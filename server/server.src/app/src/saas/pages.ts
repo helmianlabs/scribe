@@ -173,6 +173,15 @@ header.top-nav {
   border-color: var(--primary);
 }
 
+/* Small screens (down to 430px phones): wrap the bar instead of overflowing it. */
+@media (max-width: 640px) {
+  header.top-nav { padding: 10px 14px; }
+  .nav-container { flex-wrap: wrap; gap: 10px 14px; }
+  .nav-badge { display: none; }
+  .nav-links { flex-wrap: wrap; gap: 8px 14px; }
+  .nav-links a { font-size: 13.5px; }
+}
+
 main {
   max-width: 1180px;
   margin: 0 auto;
@@ -643,7 +652,7 @@ const NAV_BAR = `<header class="top-nav">
       <a href="/pricing">Pricing</a>
       <a href="/getting-started">Docs</a>
       <a href="/login">Sign in</a>
-      <button type="button" id="theme-toggle" class="theme-toggle" aria-label="Toggle theme">🌓 <span id="theme-label">Theme</span></button>
+      <button type="button" id="theme-toggle" class="theme-toggle" aria-label="Toggle theme"><span id="theme-label">Theme</span></button>
       <form method="POST" action="/try" style="margin:0;display:inline">
         <button type="submit" class="primary" style="padding:8px 16px;font-size:13.5px">Try Free</button>
       </form>
@@ -753,7 +762,10 @@ export function tryPage(): string {
 
 export function tryReadyPage(o: { mcpUrl: string; token: string; expiresIn: number; install: InstallCommands }): string {
   const days = Math.round(o.expiresIn / 86400);
-  const cursorConfig = JSON.stringify({ url: o.mcpUrl, headers: { Authorization: `Bearer ${o.token}` } });
+  // The install link carries the memory address only — never the guest key.
+  // A bearer key inside a URL leaks through browser history, logs, and
+  // referrers; the key stays in the copyable config snippets on this page.
+  const cursorConfig = JSON.stringify({ url: o.mcpUrl });
   const cursorB64 = Buffer.from(cursorConfig).toString("base64");
   const cursorDeepLink = `cursor://anysphere.cursor-deeplink/mcp/install?name=scribemem&config=${encodeURIComponent(cursorB64)}`;
 
@@ -779,7 +791,7 @@ export function tryReadyPage(o: { mcpUrl: string; token: string; expiresIn: numb
         <p class="muted" style="margin-bottom:18px">Click the button below to launch Cursor and automatically configure ScribeMem into your IDE.</p>
         <div style="display:flex;gap:12px;flex-wrap:wrap;align-items:center;margin-bottom:20px">
           <a href="${cursorDeepLink}" class="btn primary" style="font-size:15px;padding:12px 24px">
-            ⚡ Install to Cursor in 1 Click
+            Install to Cursor in 1 Click
           </a>
           <button type="button" class="btn ghost copy-btn" data-copy="${esc(o.install.cursor_json)}" style="font-size:13px;padding:11px 18px">
             Copy Cursor JSON
@@ -887,7 +899,7 @@ export function gettingStartedPage(): string {
     <p><b>Claude:</b> open Settings → Privacy → <b>Export data</b>. Claude emails you a download link — download the .zip, don't open it.</p>
     <p><b>ChatGPT:</b> open Settings → Data controls → <b>Export data</b> → Export. ChatGPT emails you a download link — download the .zip, don't open it.</p>
     <p><b>Gemini:</b> Google Takeout exports are not importable yet — we're honest about that rather than guess at your history. Your Gemini chats stay in Gemini for now.</p>
-    <p>Then come back here, go to your <a href="/dashboard">dashboard</a>, pick the .zip under <b>Bring your old chats with you</b> and press <b>Import history</b>. Your old conversations land in your memory, titled and dated, searchable by every AI you connect. Uploading the same file twice is safe — nothing is duplicated. Secrets are scrubbed before anything is stored, exactly like every other save.</p>
+    <p>Then come back here, go to your <a href="/dashboard">dashboard</a>, pick the .zip under <b>Bring your old chats with you</b> and press <b>Import history</b>. Your old conversations land in your memory, titled and dated, searchable by every AI you connect. Uploading the same file twice is safe — nothing is duplicated. Known secret patterns are redacted before anything is stored, exactly like every other save.</p>
     <p class="muted">Limits: one export file up to 50 MB and 2,000 conversations at a time. If your plan's storage fills up mid-import, the import stops safely — upgrade and upload the same file again to continue.</p>
   </div>`);
 }
@@ -920,7 +932,7 @@ export const PLANS_HTML = `<div class="plans" id="plans">
         <li>1,000 memories storage</li>
         <li>500 calls a day</li>
         <li>Connect Claude, ChatGPT and Cursor</li>
-        <li>Automatic secret & key scrubbing</li>
+        <li>Secret & key redaction on every save</li>
       </ul>
     </div>
     <form method="POST" action="/try">
@@ -954,7 +966,7 @@ export const PLANS_HTML = `<div class="plans" id="plans">
       <p class="muted">A shared memory for a crew and their AIs.</p>
       <ul class="features-list">
         <li>Everything in Personal</li>
-        <li>Shared team knowledge graph</li>
+        <li>Shared team memory</li>
         <li>Role-based access & team API keys</li>
         <li>Centralized Paddle invoicing</li>
       </ul>
@@ -1001,10 +1013,10 @@ export function homePage(): string {
         </div>
         <div class="terminal-body">
           <div><span class="t-comment"># 1. Connect Scribe Memory to your coding agent in one command</span></div>
-          <div><span class="t-cmd">$ claude mcp add scribemem https://scribemem.helmian.cloud/mcp/usr_94a2b</span></div>
-          <div style="margin-top:10px"><span class="t-comment"># 2. Work in Cursor, Claude, or ChatGPT &mdash; context is indexed automatically</span></div>
+          <div><span class="t-cmd">$ claude mcp add scribemem https://scribemem.helmian.cloud/mcp</span></div>
+          <div style="margin-top:10px"><span class="t-comment"># 2. Work in Cursor, Claude, or ChatGPT &mdash; your assistant saves what matters</span></div>
           <div>&gt; Claude: <span class="t-accent">"Decision: Using Neon Postgres with RLS for multi-tenant isolation."</span></div>
-          <div><span class="t-success">&check; Saved to Scribe Memory</span> <span class="t-comment">(filed to #architecture &bull; 0.014s &bull; secrets scrubbed)</span></div>
+          <div><span class="t-success">&check; Saved to Scribe Memory</span> <span class="t-comment">(filed to #architecture &bull; secret patterns redacted)</span></div>
           <div style="margin-top:10px"><span class="t-comment"># 3. Open Cursor in a new session &mdash; past architecture is already recalled</span></div>
           <div>&gt; Cursor: <span class="t-accent">"Found existing architecture note: Neon Postgres with RLS. Writing migration..."</span></div>
         </div>
@@ -1025,7 +1037,7 @@ export function homePage(): string {
       <div class="step-card">
         <div class="step-num">Step 02</div>
         <h3>They save what they learn</h3>
-        <p>Whenever an assistant solves a problem, discovers project patterns, or receives your preferences, it automatically saves the memory to your private bank.</p>
+        <p>When an assistant solves a problem, learns a project pattern, or picks up a preference of yours, it can file the memory in your private bank.</p>
       </div>
       <div class="step-card">
         <div class="step-num">Step 03</div>
@@ -1036,7 +1048,7 @@ export function homePage(): string {
 
     <div class="section-title" id="features">
       <h2>Built for Real Development Fleets</h2>
-      <p>Enterprise-grade security, automatic organization, and dramatic token reductions.</p>
+      <p>Enterprise-grade security, automatic organization, and on-demand recall.</p>
     </div>
 
     <div class="features-grid">
@@ -1047,18 +1059,18 @@ export function homePage(): string {
       </div>
       <div class="feature-box">
         <div class="icon-well">${ICONS.brain}</div>
-        <h4>Automated Librarian & Graph</h4>
-        <p>Automatically deduplicates, tags, and organizes memories into an interconnected knowledge graph.</p>
+        <h4>Automated Librarian</h4>
+        <p>Files, tags, and organizes every memory as it is saved, so recall stays clean.</p>
       </div>
       <div class="feature-box">
         <div class="icon-well">${ICONS.chart}</div>
-        <h4>94% Token Savings</h4>
-        <p>Pull exact relevant memories on demand instead of wasting thousands of prompt tokens on static rule files.</p>
+        <h4>On-Demand Recall</h4>
+        <p>Pull the exact relevant memories on demand instead of carrying long static rule files in every prompt.</p>
       </div>
       <div class="feature-box">
         <div class="icon-well">${ICONS.shield}</div>
-        <h4>Zero-Leak Secret Scrubbing</h4>
-        <p>API keys, passwords, bearer tokens, and private credentials are automatically redacted before saving.</p>
+        <h4>Secret & Key Redaction</h4>
+        <p>Every save is scanned first, and known API key, password, and credential patterns are redacted before anything is stored.</p>
       </div>
     </div>
 
@@ -1086,7 +1098,7 @@ export function homePage(): string {
     <div class="faq-container">
       <div class="faq-card">
         <h3>Is my data private?</h3>
-        <p>Yes. Your memory is private to your account and walled off from everyone else. Secrets, API keys, and sensitive tokens are automatically scrubbed before anything is stored.</p>
+        <p>Yes. Your memory is private to your account and walled off from everyone else. Every save is scanned, and known secret, API key, and token patterns are redacted before anything is stored.</p>
       </div>
       <div class="faq-card">
         <h3>Which AIs work with Scribe Memory?</h3>
