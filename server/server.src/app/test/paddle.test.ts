@@ -8,6 +8,7 @@ import { test, before, after } from "node:test";
 import assert from "node:assert/strict";
 import { createHmac } from "node:crypto";
 import { createServer } from "node:http";
+import { fileURLToPath } from "node:url";
 import { execFile } from "node:child_process";
 import { promisify } from "node:util";
 import { startSaas, signIn, upgrade, api, type Saas } from "./helpers.ts";
@@ -415,7 +416,7 @@ test("paddle-create-products: dry run, refuses a live key, creates once and reus
   });
   await new Promise<void>((r) => srv.listen(0, "127.0.0.1", () => r()));
   const url = `http://127.0.0.1:${(srv.address() as any).port}`;
-  const script = new URL("../scripts/paddle-create-products.mjs", import.meta.url).pathname;
+  const script = fileURLToPath(new URL("../scripts/paddle-create-products.mjs", import.meta.url));
   const env = { ...process.env, PADDLE_API_KEY: KEY, PADDLE_API_URL: url };
   try {
     const dry = await run("node", [script], { env: { ...env, PADDLE_API_KEY: "" } });

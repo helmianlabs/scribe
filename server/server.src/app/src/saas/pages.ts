@@ -647,6 +647,8 @@ const NAV_BAR = `<header class="top-nav">
       <span class="nav-badge">MCP Native</span>
     </a>
     <nav class="nav-links">
+      <a href="/veritas" style="color:var(--accent-emerald);font-weight:700">🔍 Veritas Search</a>
+      <a href="/siteguard" style="color:var(--accent-cyan);font-weight:700">🛡️ SiteGuard</a>
       <a href="/#how-it-works">How It Works</a>
       <a href="/#features">Architecture</a>
       <a href="/pricing">Pricing</a>
@@ -912,8 +914,10 @@ export function mockBillingPage(): string {
   </div>`);
 }
 
-export function paddlePayPage(opts: { token: string; environment: "sandbox" | "production" }): string {
-  return layout("Helmian Scribe checkout", `<div class="card" id="pay" data-token="${esc(opts.token)}" data-env="${esc(opts.environment)}" style="max-width:600px;margin:40px auto;text-align:center">
+export function paddlePayPage(opts: { token: string; environment: "sandbox" | "production"; priceId?: string; email?: string }): string {
+  const priceAttr = opts.priceId ? ` data-price-id="${esc(opts.priceId)}"` : "";
+  const emailAttr = opts.email ? ` data-email="${esc(opts.email)}"` : "";
+  return layout("Helmian Scribe checkout", `<div class="card" id="pay" data-token="${esc(opts.token)}" data-env="${esc(opts.environment)}"${priceAttr}${emailAttr} style="max-width:600px;margin:40px auto;text-align:center">
     <h1>Opening checkout…</h1>
     <p class="sub" id="paystatus">If nothing opens, allow pop-ups and frames from paddle.com, then reload this page.</p>
     <a href="/dashboard" class="btn ghost">Back to dashboard</a>
@@ -955,7 +959,7 @@ export const PLANS_HTML = `<div class="plans" id="plans">
         <li>Automated Librarian categorization</li>
       </ul>
     </div>
-    <a href="/login" class="btn primary" style="width:100%">Choose Personal</a>
+    <a href="/login?return_to=/billing/pay?plan=personal" class="btn primary" style="width:100%">Choose Personal</a>
   </div>
 
   <div class="plan">
@@ -971,7 +975,7 @@ export const PLANS_HTML = `<div class="plans" id="plans">
         <li>Centralized Paddle invoicing</li>
       </ul>
     </div>
-    <a href="/login" class="btn ghost" style="width:100%">Choose Team</a>
+    <a href="/login?return_to=/billing/pay?plan=team" class="btn ghost" style="width:100%">Choose Team</a>
   </div>
 </div>`;
 
@@ -1245,7 +1249,7 @@ export const THEME_JS = `(() => {
 })();`;
 
 /** Content-Security-Policy for /billing/pay only. */
-export const PADDLE_PAY_CSP = "default-src 'none'; script-src 'self' https://cdn.paddle.com https://*.paddle.com; style-src 'unsafe-inline' https://*.paddle.com; connect-src 'self' https://*.paddle.com; frame-src https://*.paddle.com; img-src 'self' data: https://*.paddle.com; font-src https://*.paddle.com; form-action 'self'; frame-ancestors 'none'; base-uri 'none'";
+export const PADDLE_PAY_CSP = "default-src 'none'; script-src 'self' https://cdn.paddle.com https://*.paddle.com https://public.profitwell.com https://*.profitwell.com; style-src 'unsafe-inline' https://*.paddle.com; connect-src 'self' https://*.paddle.com https://*.profitwell.com; frame-src https://*.paddle.com; img-src 'self' data: https://*.paddle.com https://*.profitwell.com; font-src https://*.paddle.com; form-action 'self'; frame-ancestors 'none'; base-uri 'none'";
 
 export const PADDLE_PAY_JS = `(() => {
 const el = document.getElementById('pay');
@@ -1262,6 +1266,28 @@ window.Paddle.Initialize({
     if (e.name === 'checkout.closed') location.href = '/dashboard?billing=' + (done ? 'success' : 'cancelled');
   },
 });
+const urlParams = new URLSearchParams(window.location.search);
+const txn = urlParams.get('_ptxn');
+if (txn) {
+  try {
+    window.Paddle.Checkout.open({
+      settings: { displayMode: 'overlay', theme: 'dark' },
+      transactionId: txn,
+    });
+  } catch (err) {
+    if (status) status.textContent = 'Failed to open checkout overlay. Please retry or contact support.';
+  }
+} else if (el.dataset.priceId) {
+  try {
+    window.Paddle.Checkout.open({
+      settings: { displayMode: 'overlay', theme: 'dark' },
+      items: [{ priceId: el.dataset.priceId, quantity: 1 }],
+      customer: el.dataset.email ? { email: el.dataset.email } : undefined,
+    });
+  } catch (err) {
+    if (status) status.textContent = 'Failed to open checkout overlay. Please retry or contact support.';
+  }
+}
 })();`;
 
 export const DASHBOARD_JS = `(() => {
@@ -1284,6 +1310,16 @@ async function load() {
     '<code style="padding:10px 14px;flex-grow:1;font-size:13.5px">' + esc(me.mcp_url) + '</code>' +
     '<button class="btn ghost copy-btn" data-copy="' + esc(me.mcp_url) + '" style="margin:0;padding:9px 18px;font-size:13px">Copy URL</button>' +
     '</div><p class="muted" style="font-size:13px">When your AI assistant requests authorization, click Approve to link your memory workspace.</p></div>'));
+  app.append($('<div class="card" style="border:1px solid #10b981;background:linear-gradient(145deg,rgba(16,185,129,0.06),transparent)">' +
+    '<div style="display:flex;justify-content:space-between;align-items:center;flex-wrap:wrap;gap:12px;margin-bottom:8px">' +
+    '<h2 style="color:#10b981;margin:0">🔍 Veritas Provenance Search & Research</h2>' +
+    '<a href="/veritas" class="btn ghost" style="padding:6px 14px;font-size:12.5px;color:#10b981;border-color:#10b981">Open Full Engine ↗</a></div>' +
+    '<p class="muted" style="margin-bottom:14px">Ground your queries with Scribe 1154 Spec non-biased multi-perspective consensus, SHA-256 chain of custody, and dual-tier hybrid RRF.</p>' +
+    '<div style="display:flex;gap:10px;margin-bottom:12px;flex-wrap:wrap">' +
+    '<input id="v_query" placeholder="Search historical records or memory with Veritas..." style="flex:1;min-width:240px;margin:0">' +
+    '<button class="primary" id="v_research" style="background:#10b981;border-color:#10b981;color:#070b12;font-weight:700">🏛️ Deep Research</button>' +
+    '<button class="ghost" id="v_search" style="font-weight:600">💻 Memory & Code</button>' +
+    '</div><div id="v_results" style="display:flex;flex-direction:column;gap:10px"></div></div>'));
   const memPct = p.maxMemories ? Math.min(100, Math.round((u.memories / p.maxMemories) * 100)) : 10;
   const callPct = Math.min(100, Math.round((u.calls_today / p.maxCallsPerDay) * 100));
   app.append($('<div class="card"><h2>Plan: ' + esc(p.name) + (t.plan_status !== 'active' ? ' (' + esc(t.plan_status) + ')' : '') + '</h2>' +
@@ -1310,6 +1346,37 @@ async function load() {
   document.getElementById('impgo').onclick = async () => { const f = document.getElementById('impfile').files[0]; const out = document.getElementById('impout'); if (!f) { out.textContent = 'Pick the .zip file from your export email first.'; return; } out.textContent = 'Importing… a big history can take a minute. Keep this tab open.'; try { const r = await fetch('/api/import', { method: 'POST', credentials: 'same-origin', headers: { 'Content-Type': 'application/zip', 'X-Requested-With': 'dashboard' }, body: f }); const b = await r.json().catch(() => ({})); if (!r.ok) throw new Error(b.error || ('HTTP ' + r.status)); out.textContent = 'Done: ' + b.imported + ' conversations imported, ' + b.skipped_duplicates + ' already here, ' + b.failed.length + ' could not be imported.' + (b.failed.length ? ' First problem: ' + b.failed[0].title + ' — ' + b.failed[0].error : '') + (b.note ? ' ' + b.note : ''); load(); } catch (e) { out.textContent = 'Import failed: ' + e.message; } };
   document.getElementById('export').onclick = () => { location.href = '/api/export'; };
   document.getElementById('delall').onclick = async () => { const c = prompt('Type DELETE to remove every memory in this account.'); if (c !== 'DELETE') return; try { const r = await api('/api/delete-all', { method: 'POST', body: JSON.stringify({ confirm: 'DELETE' }) }); alert('Deleted.'); load(); } catch (e) { alert(e.message); } };
+  const vrBtn = document.getElementById('v_research');
+  if (vrBtn) vrBtn.onclick = async () => {
+    const q = (document.getElementById('v_query').value || '').trim();
+    const out = document.getElementById('v_results');
+    out.innerHTML = '<p class="muted">Running Scribe 1154 deep provenance research...</p>';
+    try {
+      const res = await fetch('/api/veritas/research?q=' + encodeURIComponent(q));
+      const d = await res.json();
+      if (!d.results || !d.results.length) { out.innerHTML = '<p class="muted">No research records found.</p>'; return; }
+      out.innerHTML = d.results.map((r) => '<div style="background:var(--surface);border-left:4px solid #10b981;border-radius:8px;padding:12px;display:flex;flex-direction:column;gap:6px">' +
+        '<div style="display:flex;justify-content:space-between;align-items:center"><b style="color:#10b981;font-size:14px">' + esc(r.topic) + '</b><span class="mono" style="font-size:11px;background:rgba(16,185,129,0.1);color:#10b981;padding:2px 6px;border-radius:4px">Contestation: ' + Math.round(r.contestationScore * 100) + '%</span></div>' +
+        '<p style="margin:2px 0;font-size:13px;font-weight:600;color:var(--text)">' + esc(r.claim) + '</p>' +
+        '<div style="font-size:12px;background:var(--surface-hover);padding:8px;border-radius:6px;border:1px solid var(--surface-border)"><b style="color:#38bdf8">🏛️ Institutional:</b> ' + esc(r.clusters.institutional) + '</div>' +
+        '<div style="font-size:12px;background:var(--surface-hover);padding:8px;border-radius:6px;border:1px solid var(--surface-border)"><b style="color:#10b981">🔬 Empirical:</b> ' + esc(r.clusters.empirical) + '</div>' +
+        '<div style="font-size:12px;background:var(--surface-hover);padding:8px;border-radius:6px;border:1px solid var(--surface-border)"><b style="color:#ff7669">⚖️ Dissenting:</b> ' + esc(r.clusters.dissenting) + '</div>' +
+        '<div class="muted" style="font-size:11px;border-top:1px solid var(--surface-border);padding-top:4px">🔐 SHA-256: <code class="mono">' + esc(r.chainOfCustody.sha256.substring(0, 24)) + '...</code> &bull; Primary: ' + esc(r.chainOfCustody.primaryRecord) + '</div></div>').join('');
+    } catch (e) { out.innerHTML = '<p style="color:#ff4d4d">Research error: ' + esc(e.message) + '</p>'; }
+  };
+  const vsBtn = document.getElementById('v_search');
+  if (vsBtn) vsBtn.onclick = async () => {
+    const q = (document.getElementById('v_query').value || '').trim();
+    if (!q) return;
+    const out = document.getElementById('v_results');
+    out.innerHTML = '<p class="muted">Querying Veritas engine across memory & code...</p>';
+    try {
+      const res = await fetch('/api/veritas/search?q=' + encodeURIComponent(q));
+      const d = await res.json();
+      if (!d.results || !d.results.length) { out.innerHTML = '<p class="muted">No matches found.</p>'; return; }
+      out.innerHTML = d.results.map((r, i) => '<div style="background:var(--surface);border:1px solid var(--surface-border);border-radius:8px;padding:10px 14px"><div style="display:flex;justify-content:space-between;color:#10b981;font-weight:700;font-size:13px"><span>#' + (i+1) + ' &bull; ' + esc(r.title) + '</span><span class="mono" style="font-size:11px">RRF: ' + r.rrfScore + '</span></div><p style="margin:4px 0;font-size:12.5px;color:var(--text)">' + esc(r.snippet) + '</p><span class="muted" style="font-size:11px">📄 ' + esc(r.file) + '</span></div>').join('');
+    } catch (e) { out.innerHTML = '<p style="color:#ff4d4d">Error: ' + esc(e.message) + '</p>'; }
+  };
 }
 load();
 })();`;

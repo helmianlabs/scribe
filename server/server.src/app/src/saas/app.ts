@@ -214,10 +214,18 @@ export function createSaasApp(deps: SaasDeps) {
   app.get("/billing/mock", (_req, res) => html(res, 200, mockBillingPage()));
   // Paddle's checkout payment links point here (the account's default payment link). The page loads Paddle.js, which opens
   // the checkout for the ?_ptxn transaction. It is the only page allowed to load script and frames from paddle.com.
-  app.get("/billing/pay", (_req, res) => {
+  app.get("/billing/pay", (req, res) => {
     if (cfg.paymentProvider !== "paddle" || !cfg.paddle.clientToken) { html(res, 404, messagePage("Checkout is not available", "This server is not set up for checkout. Go back to your dashboard.")); return; }
     res.set("Content-Security-Policy", PADDLE_PAY_CSP);
-    html(res, 200, paddlePayPage({ token: cfg.paddle.clientToken, environment: cfg.paddle.clientToken.startsWith("live_") ? "production" : "sandbox" }));
+    const plan = String(req.query.plan || "");
+    const priceId = plan === "personal" ? cfg.paddle.prices.personal
+                  : plan === "team" ? cfg.paddle.prices.team
+                  : undefined;
+    html(res, 200, paddlePayPage({
+      token: cfg.paddle.clientToken,
+      environment: cfg.paddle.clientToken.startsWith("live_") ? "production" : "sandbox",
+      priceId: priceId || undefined,
+    }));
   });
   app.get("/static/paddle-pay.js", (_req, res) => res.set("Content-Type", "text/javascript; charset=utf-8").send(PADDLE_PAY_JS));
   app.get("/static/theme.js", (_req, res) => res.set("Content-Type", "text/javascript; charset=utf-8").send(THEME_JS));
