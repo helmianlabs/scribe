@@ -15,6 +15,7 @@ import { scanText, SEVERITIES, type Severity } from "./flags/scanner.js";
 import type { AlertTarget } from "./flags/alerts.js";
 import { KnowledgeGraph } from "./librarian/graph.js";
 import { registerPostOfficeTools, withInboxHint, SERVER_INSTRUCTIONS } from "./courier/tools.js";
+import { veritasSearch, veritasVerifyEvidence } from "./veritas.js";
 
 /** Self-host alerts go to ALERT_EMAIL_TO and/or ALERT_WEBHOOK_URL (both optional; stubbed if absent). */
 function selfAlertTarget(): AlertTarget {
@@ -574,6 +575,47 @@ Requires the memory.write OAuth scope. Returns the notebook name, conversation u
       }
     },
   });
+
+  // ---------------------------------------------------------------- Veritas (Scribe 1154 Spec)
+  server.registerTool(
+    "veritas_search",
+    {
+      title: "Veritas Provenance Search",
+      description: "Search historical, empirical, legal and disputed claims using the Scribe 1154 3-cluster partition (Institutional Consensus, Primary Empirical Record, and Dissenting Rigorous Analysis) with cryptographic SHA-256 chain of custody hashes.",
+      inputSchema: {
+        query: z.string().min(1).max(500).describe("Topic or claim to research (e.g. 'Federal Reserve Act of 1913', 'Gulf of Tonkin', 'Apollo 11', 'JFK')."),
+        require_evidence_chain: z.boolean().optional().describe("Require cryptographic SHA-256 hash on primary records."),
+      },
+      annotations: { readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: false },
+    },
+    async (p: { query: string; require_evidence_chain?: boolean }) => {
+      try {
+        return jsonResult(veritasSearch(p.query, { requireEvidenceChain: p.require_evidence_chain }));
+      } catch (e) {
+        return errorResult("Error in veritas_search", e);
+      }
+    }
+  );
+
+  server.registerTool(
+    "veritas_verify_evidence",
+    {
+      title: "Veritas Verify Evidence",
+      description: "Cryptographically verify the SHA-256 hash and provenance of a citation, quote, or primary source document.",
+      inputSchema: {
+        text: z.string().min(1).describe("Text, quote, or document content to verify."),
+        expected_sha256: z.string().optional().describe("Expected SHA-256 hash to test against."),
+      },
+      annotations: { readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: false },
+    },
+    async (p: { text: string; expected_sha256?: string }) => {
+      try {
+        return jsonResult(veritasVerifyEvidence(p.text, p.expected_sha256));
+      } catch (e) {
+        return errorResult("Error in veritas_verify_evidence", e);
+      }
+    }
+  );
 
   return server;
 }

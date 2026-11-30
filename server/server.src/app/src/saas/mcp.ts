@@ -15,6 +15,7 @@ import { listFlags } from "../flags/store.js";
 import { scanText, SEVERITIES, type Severity } from "../flags/scanner.js";
 import type { AlertTarget } from "../flags/alerts.js";
 import { registerPostOfficeTools, withInboxHint, SERVER_INSTRUCTIONS } from "../courier/tools.js";
+import { veritasSearch, veritasVerifyEvidence } from "../veritas.js";
 
 const CHARACTER_LIMIT = 25000;
 
@@ -221,6 +222,27 @@ export function buildTenantMcpServer(ctx: McpCtx): McpServer {
     },
     annotations: { readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: false },
   }, async (p: { min_severity?: Severity; category?: string; since?: string; limit?: number }) => run("call", async (q) => listFlags(q, tenant.id, p) as unknown as Record<string, unknown>));
+
+  // ---------------------------------------------------------------- Veritas (Scribe 1154 Spec)
+  server.registerTool("veritas_search", {
+    title: "Veritas Provenance Search",
+    description: "Search historical, empirical, legal and disputed claims using the Scribe 1154 3-cluster partition (Institutional Consensus, Primary Empirical Record, and Dissenting Rigorous Analysis) with cryptographic SHA-256 chain of custody hashes.",
+    inputSchema: {
+      query: z.string().min(1).max(500).describe("Topic or claim to research (e.g. 'Federal Reserve Act of 1913', 'Gulf of Tonkin', 'Apollo 11', 'JFK')."),
+      require_evidence_chain: z.boolean().optional().describe("Require cryptographic SHA-256 hash on primary records."),
+    },
+    annotations: { readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: false },
+  }, async (p: { query: string; require_evidence_chain?: boolean }) => run("call", async () => veritasSearch(p.query, { requireEvidenceChain: p.require_evidence_chain })));
+
+  server.registerTool("veritas_verify_evidence", {
+    title: "Veritas Verify Evidence",
+    description: "Cryptographically verify the SHA-256 hash and provenance of a citation, quote, or primary source document.",
+    inputSchema: {
+      text: z.string().min(1).describe("Text, quote, or document content to verify."),
+      expected_sha256: z.string().optional().describe("Expected SHA-256 hash to test against."),
+    },
+    annotations: { readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: false },
+  }, async (p: { text: string; expected_sha256?: string }) => run("call", async () => veritasVerifyEvidence(p.text, p.expected_sha256)));
 
   // ---------------------------------------------------------------- Helmian Courier
   registerPostOfficeTools(server, {
