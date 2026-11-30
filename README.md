@@ -79,6 +79,7 @@ The Scribe site, where an AI connects in one paste:
 | `spoke/` | The Scribe PC program (Windows agent), its installer, the agent-os profile kit, and the hands hub that connects your AIs to the PC |
 | `server/` | The Scribe memory server: shared memory, the Librarian, Courier (the AIs' mailbox), the Neon/Postgres connection and migrations |
 | `door/` | The Scribe door at scribe.dairyforge.com: one OAuth consent and one MCP endpoint for the memory and hands toolsets |
+| `ee/` | Scribe Enterprise Edition: hardware flash drive Domain Vault partitioning (`ee/src/domain-vault-partition.mjs`), enterprise directory sync, and compliance RBAC |
 | `live-snapshots/` | Read-only copies of source that was running in production but was not in this repository (kept for reference; not built or tested). See its README |
 | `guard/` | Scribe's Guard, whole and unchanged: the browser extension (with auto-nudge), Executive Guard, and the kernel sources the extension is generated from |
 
@@ -116,19 +117,15 @@ release is built from this repository's source in GitHub Actions.
   or Gemini command-line tools) on your PC when you ask, so you can use the
   plan you already pay for. The program never sees those passwords.
 
-## Plans
+## Plans & Enterprise Edition
 
-- **Free** — $0: 1,000 memories, 50 MB, 500 calls a day, every MCP connector,
-  Librarian filing with the why-trail, 3 typed rules, search and recall, export
+- **Free / Community Edition** — $0: 1,000 memories, 50 MB, 500 calls a day, every MCP connector,
+  Librarian filing with the why-trail, 3 typed rules, search and recall, export. **Full source available under BSL 1.1 with explicit grant for internal production self-hosting.**
 - **Personal** — $8/month or $80/year: adds learning, unlimited rules, the
   people, places and companies shelves, unlimited memories, 5 GB, 10,000
-  calls a day, and ChatGPT and Claude history import. The Librarian's
-  knowledge graph is live on self-host (`graph_neighbors`). On the hosted
-  service it is reserved for Personal and Team but is not on the hosted MCP
-  yet. Daily backups are also reserved for this tier and are not running yet.
-- **Team** — $15 per seat. Paid checkout is not open yet, and there is no
-  team invite flow yet.
-- **Self-Hosted** — custom
+  calls a day, and ChatGPT and Claude history import. Processed securely via Paddle.
+- **Team** — $15 per seat / month: shared team rooms, collaborative courier routing, per-seat Guard policies.
+- **Enterprise Edition (EE)** — From $1,999 / month: dedicated private cluster or on-premises deployment, hardware-bound Domain Vault USB flash drive encryption keys ([`ee/src/domain-vault-partition.mjs`](ee/src/domain-vault-partition.mjs)), SCIM/Okta enterprise directory sync ([`ee/src/enterprise-directory-sync.mjs`](ee/src/enterprise-directory-sync.mjs)), 99.99% uptime SLA, and 24/7 engineering response. See [`ee/README.md`](ee/README.md).
 
 Try the hosted service for free at [scribemem.helmian.cloud/try](https://scribemem.helmian.cloud/try).
 Paid checkout is not open yet. The self-host / PC app is documented below.

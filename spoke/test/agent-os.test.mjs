@@ -265,7 +265,10 @@ test('each hook snippet is valid in its native form using that tool own event na
         `${target} must configure ${expectations[target].turnEnd}`,
       );
       const scriptPath = join(targetDir, 'agent-os', 'hooks', 'session-start-context.mjs');
-      assert.ok(snippet.includes(scriptPath), `${target}: the command must point at the installed hook`);
+      assert.ok(
+        snippet.includes(scriptPath) || snippet.includes(scriptPath.replace(/\\/g, '/')),
+        `${target}: the command must point at the installed hook`,
+      );
       assert.ok(existsSync(scriptPath), `${target}: ${scriptPath} does not exist`);
       continue;
     }

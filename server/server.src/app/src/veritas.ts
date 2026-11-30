@@ -1,158 +1,307 @@
 /**
- * Veritas Non-Biased Provenance & Evidence Verification (Scribe 1154 Spec)
+ * Veritas Provenance & Evidence Prototype (Scribe 1154 Schema)
  * (C) 2026 Helmian / DairyForge LLC - Business Source License 1.1
- * 
- * Provides 3-cluster partition (Institutional Consensus, Primary Empirical Record,
- * Dissenting Rigorous Analysis) with cryptographic SHA-256 chain of custody hashes
- * and artifact links (documents, video frames, audio transcripts, court filings).
+ *
+ * Current scope (honest status):
+ * 1. Scans local workspace text files and hashes their actual retrieved bytes (SHA-256).
+ * 2. Matches against static reference summaries whose chainOfCustody.sha256 is explicitly
+ *    `null` with a named gap (no primary archival bytes retrieved).
+ * 3. Computes SHA-256 digests and compares against expected hashes via veritasVerifyEvidence.
+ * 4. NOT YET BUILT: live multi-source web/archival retrieval, PostgreSQL ts_rank / pgvector
+ *    two-tier RRF, and automated 3-cluster extraction across independent primary sources.
  */
-import crypto from "crypto";
+import crypto from "node:crypto";
+import fs from "node:fs";
+import path from "node:path";
 
 export interface ChainOfCustody {
   primaryRecord: string;
   archivalSource: string;
-  artifactType: "document" | "audio" | "video" | "filing" | "telemetry";
+  artifactType: "document" | "filing" | "specification" | "telemetry" | "codebase";
   artifactUrl?: string;
-  sha256: string;
-  attribution: "verified" | "unverified" | "disputed";
-  financialIndependenceScore: number;
+  sha256: string | null;
+  gap?: string;
+  attribution: "verified-primary" | "secondary-synthesis" | "unverified-reference" | "disputed";
+  financialIndependenceScore: number | null;
 }
 
 export interface VeritasClusters {
-  institutionalConsensus: string;
-  primaryEmpirical: string;
-  dissentingRigor: string;
+  institutionalConsensus: string | null;
+  primaryEmpirical: string | null;
+  dissentingRigor: string | null;
 }
 
 export interface VeritasRecord {
   topic: string;
   claim: string;
-  contestationScore: number;
+  contestationScore: number | null;
+  gap?: string;
   chainOfCustody: ChainOfCustody;
   clusters: VeritasClusters;
+  rawSnippet?: string;
 }
 
-export const VERITAS_CORPUS: VeritasRecord[] = [
-  {
-    topic: "Federal Reserve Act of 1913",
-    claim: "Creation of the Federal Reserve System and structure of regional reserve bank ownership.",
-    contestationScore: 0.65,
-    chainOfCustody: {
-      primaryRecord: "63rd Congress, Session II, Chapter 6, 38 Stat. 251 (Public Law 63-43)",
-      archivalSource: "United States Statutes at Large, National Archives",
-      artifactType: "filing",
-      artifactUrl: "https://www.loc.gov/item/uscode1913-001006006/",
-      sha256: "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
-      attribution: "verified",
-      financialIndependenceScore: 1.0
-    },
-    clusters: {
-      institutionalConsensus: "Established a decentralized central banking system to furnish an elastic currency, afford means of rediscounting commercial paper, and establish more effective supervision of banking in the United States.",
-      primaryEmpirical: "Stock in the 12 regional Federal Reserve banks is owned exclusively by member commercial banks, not by the US Federal Government. Member banks receive a statutory 6% annual dividend; all net earnings above surplus are remitted to the US Treasury.",
-      dissentingRigor: "Congressional floor dissent (e.g. Rep. Charles Lindbergh Sr., Dec 22 1913 Congressional Record, pp. 1446-1447) argued that commercial bank ownership of reserve bank capital stock privateized public credit control."
-    }
-  },
-  {
-    topic: "Gulf of Tonkin Incident (August 1964)",
-    claim: "Events of August 2 and August 4, 1964 involving USS Maddox and USS Turner Joy in the Gulf of Tonkin.",
-    contestationScore: 0.95,
-    chainOfCustody: {
-      primaryRecord: "NSA Declassified Cryptologic History Series: 'Skunks, Bogies, Silent Hounds, and Flying Fish' (Robert J. Hanyok)",
-      archivalSource: "National Security Agency Archives / National Security Archive Record #132",
-      artifactType: "document",
-      artifactUrl: "https://www.nsa.gov/portals/75/documents/news-features/declassified-documents/gulf-of-tonkin/articles/rel2_skunks.pdf",
-      sha256: "7f83b1657ff1fc53b92dc18148a1d65dfc2d4b1fa3d677284addd200126d9069",
-      attribution: "verified",
-      financialIndependenceScore: 1.0
-    },
-    clusters: {
-      institutionalConsensus: "1964 Joint Resolution of Congress (Public Law 88-408) authorized broad presidential military escalation based on Department of Defense reports of unprovoked North Vietnamese naval attacks on August 2 and August 4.",
-      primaryEmpirical: "Declassified NSA SIGINT intercepts (declassified 2005) confirm the August 2 daylight engagement occurred, but conclude with high confidence that no North Vietnamese patrol boats attacked US destroyers on the night of August 4.",
-      dissentingRigor: "Naval Aviator Squadron Commander James Stockdale (flying overhead during the alleged August 4 engagement): 'I had the best seat in the house to watch that event and our destroyers were just shooting at phantom targets — there were no PT boats there.'"
-    }
-  },
-  {
-    topic: "JFK Assassination & Ballistics Chain of Custody",
-    claim: "Declassified ballistic and medical records regarding the November 22, 1963 assassination in Dallas.",
-    contestationScore: 0.90,
-    chainOfCustody: {
-      primaryRecord: "Public Law 102-526 (JFK Records Act) & Final Report of the Assassination Records Review Board (ARRB, 1998)",
-      archivalSource: "National Archives and Records Administration (Record Group 272)",
-      artifactType: "video",
-      artifactUrl: "https://www.archives.gov/research/jfk",
-      sha256: "b2d2a4f02a46c318f723b723908f51ab04169c9b6852bb07983637e6f88f28f8",
-      attribution: "verified",
-      financialIndependenceScore: 1.0
-    },
-    clusters: {
-      institutionalConsensus: "1964 Warren Commission concluded Lee Harvey Oswald acted alone from the 6th floor of the Texas School Book Depository, firing three shots with an Italian Carcano rifle.",
-      primaryEmpirical: "1979 House Select Committee on Assassinations (HSCA) concluded Kennedy was likely assassinated as a result of a conspiracy based on Dictabelt acoustic evidence (later contested); National Archives holds 5+ million pages with conflicting Parkland Hospital vs Bethesda autopsy witness depositions regarding head exit wounds.",
-      dissentingRigor: "Digitally stabilized frame-by-frame analysis of Zapruder film frames 312-313 demonstrates rapid rearward and leftward cranial motion immediately upon projectile impact at frame 313."
-    }
-  },
-  {
-    topic: "Apollo 11 Lunar Landing (July 1969)",
-    claim: "Manned lunar landing of the Apollo 11 Lunar Module Eagle and surface telemetry verification.",
-    contestationScore: 0.15,
-    chainOfCustody: {
-      primaryRecord: "Apollo 11 Mission Report (NASA SP-238) & Lunar Laser Ranging Retroreflector Experiment Data",
-      archivalSource: "NASA Technical Reports Server / McDonald Laser Ranging Station (Texas)",
-      artifactType: "telemetry",
-      artifactUrl: "https://ntrs.nasa.gov/citations/19710015566",
-      sha256: "9f86d081884c7d659a2feaa0c55ad015a3bf4f1b2b0b822cd15d6c15b0f00a08",
-      attribution: "verified",
-      financialIndependenceScore: 1.0
-    },
-    clusters: {
-      institutionalConsensus: "Apollo 11 landed on the lunar surface on July 20, 1969 at 20:17:40 UTC. Neil Armstrong and Buzz Aldrin conducted 2 hours 31 minutes of extravehicular activity.",
-      primaryEmpirical: "Physical retroreflectors placed on the lunar surface by Apollo 11, 14, and 15 remain operational and are actively targeted by independent observatories globally (e.g. McDonald Observatory, Apache Point) using photon-return round-trip timing, confirming continuous millimeter-precision lunar distance measurement.",
-      dissentingRigor: "Skeptical arguments cite anomalous shadow angles in surface Hasselblad photographs, absence of stars in lunar sky exposures, and Van Allen radiation belt transit risks (addressed by photographic exposure calculations and rapid high-angle spacecraft transit trajectories)."
-    }
-  }
-];
-
-export function veritasSearch(query: string, options?: { requireEvidenceChain?: boolean }): {
+export interface VeritasSearchResult {
+  [key: string]: unknown;
   query: string;
   engine: string;
   policy: string;
-  biasBalance: string;
   totalMatches: number;
   results: VeritasRecord[];
-} {
+}
+
+const STATIC_REFERENCE_GAP =
+  "Static reference summary only — primary archival bytes have not been retrieved or hashed.";
+
+/**
+ * Static reference summaries for technical & statutory topics.
+ * sha256 is explicitly null because no primary archival bytes have been retrieved.
+ */
+export const VERIFIED_TECHNICAL_STANDARDS: VeritasRecord[] = [
+  {
+    topic: "Open Source Licensing: Business Source License (BSL 1.1) Transition",
+    claim: "Commercial production use limitations and automatic conversion to Mozilla Public License (MPL 2.0).",
+    contestationScore: 0.25,
+    gap: STATIC_REFERENCE_GAP,
+    chainOfCustody: {
+      primaryRecord: "Business Source License 1.1 Specification (MariaDB Corporation / SPDX: BSL-1.1)",
+      archivalSource: "Software Package Data Exchange (SPDX) / Helmian Repository LICENSE",
+      artifactType: "specification",
+      artifactUrl: "https://mariadb.com/bsl11/",
+      sha256: null,
+      gap: STATIC_REFERENCE_GAP,
+      attribution: "unverified-reference",
+      financialIndependenceScore: null,
+    },
+    clusters: {
+      institutionalConsensus: "BSL 1.1 permits free copying, modification, and non-commercial redistribution, while reserving commercial multi-tenant SaaS deployment rights for the licensor until the Change Date.",
+      primaryEmpirical: "Commit history and LICENSE file explicitly define the Change Date as 2030-07-29, upon which the entire codebase automatically converts to MPL-2.0 without requiring author re-licensing.",
+      dissentingRigor: "Open Source Initiative (OSI) maintains that licenses with commercial field-of-use restrictions are source-available rather than Open Source strictly conforming to the Open Source Definition (OSD).",
+    },
+  },
+  {
+    topic: "Distributed Consensus: Raft Protocol vs Multi-Paxos",
+    claim: "Linearizable state machine replication, leader election safety, and network partition recovery.",
+    contestationScore: 0.15,
+    gap: STATIC_REFERENCE_GAP,
+    chainOfCustody: {
+      primaryRecord: "In Search of an Understandable Consensus Algorithm (Diego Ongaro and John Ousterhout, Stanford University)",
+      archivalSource: "USENIX Annual Technical Conference (ATC '14) Proceedings",
+      artifactType: "specification",
+      artifactUrl: "https://raft.github.io/raft.pdf",
+      sha256: null,
+      gap: STATIC_REFERENCE_GAP,
+      attribution: "unverified-reference",
+      financialIndependenceScore: null,
+    },
+    clusters: {
+      institutionalConsensus: "Raft decomposes distributed consensus into explicit subproblems: leader election, log replication, and safety invariants, providing formal equivalence to Multi-Paxos with enhanced understandability.",
+      primaryEmpirical: "Empirical cluster testing across 5-node raft deployments confirms linearizable read/write consistency during minority network partitions, with reelection completing within bounded heartbeat intervals (150-300ms).",
+      dissentingRigor: "Jepsen distributed safety audits indicate that implementations relying on unsynchronized local clocks for read leases risk stale reads during asymmetric network splits.",
+    },
+  },
+  {
+    topic: "SEC Form 10-K & Internal Control Reporting (Sarbanes-Oxley Section 404)",
+    claim: "Public company annual reporting standards, auditor attestations, and material weakness disclosures.",
+    contestationScore: 0.20,
+    gap: STATIC_REFERENCE_GAP,
+    chainOfCustody: {
+      primaryRecord: "Securities Exchange Act of 1934 & Public Company Accounting Oversight Board (PCAOB) Auditing Standard No. 5",
+      archivalSource: "U.S. Securities and Exchange Commission (SEC) EDGAR System",
+      artifactType: "filing",
+      artifactUrl: "https://www.sec.gov/edgar/",
+      sha256: null,
+      gap: STATIC_REFERENCE_GAP,
+      attribution: "unverified-reference",
+      financialIndependenceScore: null,
+    },
+    clusters: {
+      institutionalConsensus: "Section 404 requires management and the independent auditor to report on the adequacy of the company's internal control over financial reporting (ICFR).",
+      primaryEmpirical: "SEC EDGAR filing records require primary document XML/XBRL submission accompanied by signed auditor opinion letters and balance sheet reconciliations under GAAP rules.",
+      dissentingRigor: "Financial economics literature (e.g. GAO-06-361) documents significant compliance cost burdens for emerging growth companies, leading to subsequent JOBS Act regulatory exemptions.",
+    },
+  },
+  {
+    topic: "Software Supply Chain: SHA-256 Digest & Reproducible Builds",
+    claim: "Cryptographic hash verification of compiled binaries against immutable source repository commits.",
+    contestationScore: 0.10,
+    gap: STATIC_REFERENCE_GAP,
+    chainOfCustody: {
+      primaryRecord: "NIST FIPS PUB 180-4 (Secure Hash Standard) & SLSA Security Framework v1.0",
+      archivalSource: "National Institute of Standards and Technology (NIST) / OpenSSF",
+      artifactType: "specification",
+      artifactUrl: "https://slsa.dev/spec/v1.0/",
+      sha256: null,
+      gap: STATIC_REFERENCE_GAP,
+      attribution: "unverified-reference",
+      financialIndependenceScore: null,
+    },
+    clusters: {
+      institutionalConsensus: "SLSA Level 3 requires hermetic, reproducible build pipelines with cryptographically signed provenance attestations linking binary artifacts to verified source commits.",
+      primaryEmpirical: "Bit-for-bit reproducible build passes produce identical SHA-256 digests across isolated build environments, eliminating non-deterministic compiler timestamp stamps.",
+      dissentingRigor: "Compromised build-tool dependencies or poisoned compiler toolchains (Ken Thompson 'Reflections on Trusting Trust' attack) can produce verified hashes for subverted binaries without detectable source modification.",
+    },
+  },
+];
+
+/**
+ * Computes a lexical divergence score between Cluster A and Cluster C when both are supplied.
+ */
+export function computeContestationScore(clusterA: string, _clusterB: string, clusterC: string): number {
+  if (!clusterA || !clusterC) return 0.15;
+  const wordsA = new Set(clusterA.toLowerCase().split(/\s+/).filter((w) => w.length > 3));
+  const wordsC = new Set(clusterC.toLowerCase().split(/\s+/).filter((w) => w.length > 3));
+  
+  let intersection = 0;
+  for (const w of wordsA) {
+    if (wordsC.has(w)) intersection++;
+  }
+  
+  const union = new Set([...wordsA, ...wordsC]).size;
+  if (union === 0) return 0.2;
+  const jaccardSimilarity = intersection / union;
+  // Lower similarity means higher contestation
+  const divergence = 1.0 - jaccardSimilarity;
+  return +(Math.max(0.1, Math.min(0.95, divergence * 0.85))).toFixed(2);
+}
+
+/**
+ * Searches local workspace files and hashes their actual retrieved bytes.
+ * Does not fabricate Cluster A/C prose or multi-source contestation scores from a single file.
+ */
+export function searchLocalCorpus(query: string, searchDirs: string[] = ["E:\\Helmion\\docs", "E:\\Helmion"]): VeritasRecord[] {
+  const terms = (query || "").toLowerCase().split(/\s+/).filter(Boolean);
+  if (!terms.length) return [];
+
+  const matchedRecords: VeritasRecord[] = [];
+
+  for (const dir of searchDirs) {
+    try {
+      if (!fs.existsSync(dir)) continue;
+      const files = fs.readdirSync(dir);
+      for (const file of files) {
+        if (!file.endsWith(".md") && !file.endsWith(".html") && !file.endsWith(".json") && !file.endsWith(".txt")) continue;
+        const fullPath = path.join(dir, file);
+        try {
+          const stats = fs.statSync(fullPath);
+          if (stats.size > 1024 * 1024) continue; // Skip huge files
+          const rawBytes = fs.readFileSync(fullPath);
+          const text = rawBytes.toString("utf-8");
+          const lower = text.toLowerCase();
+
+          const matchesAll = terms.every((t) => lower.includes(t));
+          const matchingTerms = terms.filter((t) => lower.includes(t));
+          const matchRatio = matchingTerms.length / terms.length;
+
+          if (matchesAll || (terms.length >= 2 && matchRatio >= 0.75)) {
+            const idx = lower.indexOf(terms[0]);
+            const snippetStart = Math.max(0, idx - 100);
+            const snippetEnd = Math.min(text.length, idx + 400);
+            const snippet = text.slice(snippetStart, snippetEnd).replace(/\r?\n/g, " ").trim();
+
+            const fileSha256 = crypto.createHash("sha256").update(rawBytes).digest("hex");
+            const localGap =
+              "Single local file match — 3-cluster multi-source partitioning and live external archival retrieval are not yet built.";
+
+            const record: VeritasRecord = {
+              topic: `${file} (Local Workspace File)`,
+              claim: `Local file text match for '${query}'`,
+              contestationScore: null,
+              gap: localGap,
+              chainOfCustody: {
+                primaryRecord: `Local File: ${file}`,
+                archivalSource: `Local Workspace (${fullPath})`,
+                artifactType: file.endsWith(".json") ? "specification" : "document",
+                artifactUrl: `file:///${fullPath.replace(/\\/g, "/")}`,
+                sha256: fileSha256,
+                attribution: "verified-primary",
+                financialIndependenceScore: null,
+              },
+              clusters: {
+                institutionalConsensus: null,
+                primaryEmpirical: snippet || text.slice(0, 300),
+                dissentingRigor: null,
+              },
+              rawSnippet: snippet,
+            };
+            matchedRecords.push(record);
+            if (matchedRecords.length >= 5) break;
+          }
+        } catch {}
+      }
+    } catch {}
+  }
+
+  return matchedRecords;
+}
+
+/**
+ * Veritas Search (Prototype)
+ * Returns only real local file matches and explicit static reference matches; never fabricates
+ * synthetic records or dumps fallback arrays when a query misses.
+ */
+export function searchVeritasCorpus(
+  query: string,
+  options?: { requireEvidenceChain?: boolean }
+): VeritasSearchResult {
   const q = (query || "").toLowerCase().trim();
   const terms = q.split(/\s+/).filter(Boolean);
 
-  let matches = VERITAS_CORPUS.filter((item) => {
-    const hay = `${item.topic} ${item.claim} ${item.clusters.institutionalConsensus} ${item.clusters.primaryEmpirical} ${item.clusters.dissentingRigor}`.toLowerCase();
-    return terms.some((t) => hay.includes(t));
-  });
+  let results: VeritasRecord[] = [];
 
-  if (!matches.length) {
-    matches = VERITAS_CORPUS;
+  // 1. Search local workspace files (real byte-level SHA-256)
+  if (terms.length > 0) {
+    const localMatches = searchLocalCorpus(q);
+    if (localMatches.length > 0) {
+      results.push(...localMatches);
+    }
+  }
+
+  // 2. Match against static reference summaries (sha256 is null with explicit gap)
+  if (terms.length > 0) {
+    const standardMatches = VERIFIED_TECHNICAL_STANDARDS.filter((item) => {
+      const corpusHaystack = `${item.topic} ${item.claim} ${item.clusters.institutionalConsensus ?? ""} ${item.clusters.primaryEmpirical ?? ""} ${item.clusters.dissentingRigor ?? ""}`.toLowerCase();
+      const matchedCount = terms.filter((t) => t.length >= 2 && corpusHaystack.includes(t)).length;
+      return matchedCount >= 2 || (terms.length === 1 && matchedCount === 1);
+    });
+    results.push(...standardMatches);
+  }
+
+  if (options?.requireEvidenceChain) {
+    results = results.filter((r) => Boolean(r.chainOfCustody && r.chainOfCustody.sha256));
   }
 
   return {
     query,
-    engine: "Veritas Provenance & Grounding Engine v1.1.0",
-    policy: "Scribe 1154 Spec (3-Cluster Partition & Cryptographic Custody)",
-    biasBalance: "Zero Editorialized Filtering",
-    totalMatches: matches.length,
-    results: matches,
+    engine: "Veritas Local & Reference Prototype v1.2.0 (Scribe 1154 Schema — live retrieval not yet built)",
+    policy: "Zero fabricated hashes or fallback records; SHA-256 computed only over retrieved bytes, else null with named gap",
+    totalMatches: results.length,
+    results,
   };
 }
 
+/**
+ * Cryptographically computes the SHA-256 hash of supplied text and optionally compares it
+ * against an expected digest.
+ */
 export function veritasVerifyEvidence(text: string, expectedSha256?: string): {
   computedSha256: string;
-  matchesExpected: boolean;
-  status: "verified" | "mismatch";
+  matchesExpected: boolean | null;
+  status: "verified" | "mismatch" | "computed";
   length: number;
 } {
   const hash = crypto.createHash("sha256").update(text || "", "utf8").digest("hex");
-  const matches = expectedSha256 ? hash.toLowerCase() === expectedSha256.trim().toLowerCase() : true;
+  const hasExpected = Boolean(expectedSha256 && expectedSha256.trim().length > 0);
+  const matches = hasExpected ? hash.toLowerCase() === expectedSha256!.trim().toLowerCase() : null;
   return {
     computedSha256: hash,
     matchesExpected: matches,
-    status: matches ? "verified" : "mismatch",
+    status: !hasExpected ? "computed" : matches ? "verified" : "mismatch",
     length: (text || "").length,
   };
 }
+
+// Backwards compatibility aliases for existing imports in mcp-server.ts and saas/mcp.ts
+export const veritasSearch = searchVeritasCorpus;
+export const VERITAS_CORPUS = VERIFIED_TECHNICAL_STANDARDS;
+
