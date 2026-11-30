@@ -243,6 +243,13 @@ See [PRIVACY.md](PRIVACY.md).
 
 ## License
 
-Business Source License 1.1. Copyright (c) 2026 DairyForge LLC. Bundled
+Source-available under the [Business Source License 1.1](LICENSE). It is not
+an open source license. Self-hosting and other production use are free for your
+own personal use or your organization's internal business operations. Selling
+it, offering it to others as a hosted or managed service, or including it in a
+paid product or service needs a commercial license from DairyForge LLC. The
+[LICENSE](LICENSE) text controls.
+
+Copyright (c) 2026 DairyForge LLC. Bundled
 Node.js is under its own license
 (https://github.com/nodejs/node/blob/main/LICENSE).
