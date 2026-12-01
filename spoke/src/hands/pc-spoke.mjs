@@ -28,6 +28,7 @@ import { homedir, hostname, platform, tmpdir } from 'node:os';
 import { dirname, isAbsolute, join, relative, resolve, sep } from 'node:path';
 import { MAX_OUTPUT_BYTES, PHONE_COMMANDS, POWERSHELL_READ_CAPABILITY, TOOLS, cleanScopeSummary, isReadOnlyCall, validateArgs, verifyApproval } from '../../hands-mcp/src/shared/protocol.mjs';
 import { defaultRootGrantsPath, loadRootGrants } from './root-grants.mjs';
+import { createModelProviders } from './model-providers.mjs';
 
 export { defaultRootGrantsPath } from './root-grants.mjs';
 
@@ -335,7 +336,9 @@ function globToRegex(glob) {
   return new RegExp(`^${glob.replace(/[.+^${}()|[\]\\]/g, '\\$&').replace(/\*/g, '.*').replace(/\?/g, '.')}$`, 'i');
 }
 
-export function createExecutor({ roots, grantedRoots = [], rootGrantsPath = null, rootGrantDeviceId = null, rootGrantProvider = null, guardPublicKeyX = null, guardDeviceId = 'hands-mcp', spawnImpl = spawn, fetchImpl = fetch, now = Date.now, usedDecisionsPath = null, usedStore = null } = {}) {
+export function createExecutor({ roots, grantedRoots = [], rootGrantsPath = null, rootGrantDeviceId = null, rootGrantProvider = null, guardPublicKeyX = null, guardDeviceId = 'hands-mcp', spawnImpl = spawn, fetchImpl = fetch, now = Date.now, usedDecisionsPath = null, usedStore = null, modelProviders = {} } = {}) {
+  const modelBudget = createUsedDecisionStore({ path: usedDecisionsPath ? `${usedDecisionsPath}.model-quota` : null, now });
+  const generateModel = createModelProviders({ connections: modelProviders, fetchImpl, now, budgetStore: modelBudget });
   const usedDecisions = usedStore || createUsedDecisionStore({ path: usedDecisionsPath, now });
 
   // Granted roots are reloaded for every file operation, so revoking a grant
@@ -435,6 +438,7 @@ export function createExecutor({ roots, grantedRoots = [], rootGrantsPath = null
 
     try {
       switch (job.tool) {
+        case 'provider_generate': return generateModel(args);
         case 'list_files': {
           const dir = await confineFor(args.path);
           const re = args.glob ? globToRegex(args.glob) : null;
@@ -714,8 +718,9 @@ export function expandRootsForScope({ roots = [], scopePick = null, driveRoots =
   return [...new Set([...roots, ...drives])];
 }
 
-async function detectCapabilities(fetchImpl) {
+async function detectCapabilities(fetchImpl, modelProviders = {}) {
   const caps = ['local-files'];
+  if (Object.keys(modelProviders).length) caps.push('model-api');
   if (platform() === 'win32') caps.push('powershell', POWERSHELL_READ_CAPABILITY, 'pc-browser');
   // The phone capability means the Android bridge answers on this PC; an
   // actually-connected phone is a per-call question (phone-status).
@@ -741,7 +746,7 @@ export function startSpoke({ config, fetchImpl = fetch, log = (...a) => console.
   });
   const deviceId = config.deviceId || defaultSpokeDeviceId();
   const rootGrantsPath = config.rootGrantsPath || defaultRootGrantsPath();
-  const exec = executor || createExecutor({ roots, rootGrantsPath, rootGrantDeviceId: deviceId, guardPublicKeyX: config.guardPublicKeyX || null, guardDeviceId: config.guardDeviceId || 'hands-mcp', fetchImpl, usedDecisionsPath: config.usedDecisionsPath || defaultUsedDecisionsPath() });
+  const exec = executor || createExecutor({ roots, rootGrantsPath, rootGrantDeviceId: deviceId, guardPublicKeyX: config.guardPublicKeyX || null, guardDeviceId: config.guardDeviceId || 'hands-mcp', fetchImpl, usedDecisionsPath: config.usedDecisionsPath || defaultUsedDecisionsPath(), modelProviders: config.modelProviders || {} });
   let stopped = false;
   let ctrl = null;
   let caps = null;
@@ -764,7 +769,7 @@ export function startSpoke({ config, fetchImpl = fetch, log = (...a) => console.
     let backoff = 1000;
     while (!stopped) {
       try {
-        if (!caps || Date.now() - capsAt > 300000) { caps = await detectCapabilities(fetchImpl); capsAt = Date.now(); }
+        if (!caps || Date.now() - capsAt > 300000) { caps = await detectCapabilities(fetchImpl, config.modelProviders); capsAt = Date.now(); }
         const pollScope = await provideScope().catch(() => null);
         // stop() may have landed during the scope build: a stopped loop must
         // never post again (a late poll parks server-side and can steal a job

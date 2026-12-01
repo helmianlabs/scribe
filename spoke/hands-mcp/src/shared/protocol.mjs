@@ -96,6 +96,7 @@ export const PHONE_READ_COMMANDS = Object.freeze(Object.keys(PHONE_COMMANDS).fil
 export const PHONE_ACT_COMMANDS = Object.freeze(Object.keys(PHONE_COMMANDS).filter((id) => PHONE_COMMANDS[id].mutating));
 
 export const TOOLS = Object.freeze({
+  provider_generate: { mutating: true, needs: ['model-api'], description: 'Send a prompt to an operator-configured free model API on a device. Requires Guard approval; credentials stay on that device. No automatic retries or paid fallback.' },
   list_files: { mutating: false, needs: ['local-files'], description: 'List files under a folder inside the PC workspace roots.' },
   read_file: { mutating: false, needs: ['local-files'], description: 'Read a text file inside the PC workspace roots (secrets paths refused, 64 KB cap).' },
   search_files: { mutating: false, needs: ['local-files'], description: 'Search inside the PC workspace roots: match file names by glob and/or file text by a plain-text query (secrets paths refused, results capped).' },
@@ -154,6 +155,12 @@ function validatePhoneArgs(a, wantMutating) {
 export function validateArgs(tool, args = {}) {
   const a = args && typeof args === 'object' ? args : {};
   switch (tool) {
+    case 'provider_generate': {
+      if (!['openrouter', 'nvidia', 'cloudflare'].includes(a.provider)) throw new ArgError('Unknown model provider');
+      const maxTokens = a.maxTokens ?? 256;
+      if (!Number.isInteger(maxTokens) || maxTokens < 1 || maxTokens > 1024) throw new ArgError('maxTokens must be 1..1024');
+      return { provider: a.provider, model: str(a.model, 'model', 200), prompt: str(a.prompt, 'prompt', 20000), maxTokens };
+    }
     case 'list_files':
       return { path: str(a.path, 'path', 1024), ...(a.glob ? { glob: str(a.glob, 'glob', 200) } : {}) };
     case 'read_file': {

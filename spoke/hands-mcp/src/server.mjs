@@ -43,6 +43,8 @@ export function buildMcpServer(hands, auth, hooks = {}) {
   // lists them under "devices") to run this call there instead of on the PC.
   const DEVICE_ARG = ' Optional argument "device": run on that connected device instead of the PC (see hands_status). Optional "mailbox": your Scribe mailbox name (e.g. "claude.ai", "gemini"); if a human approval is still pending when this call returns, the result is mailed there once approved.';
   const deviceSchema = { device: z.string().optional(), mailbox: z.string().optional() };
+  server.registerTool('provider_generate', { description: TOOLS.provider_generate.description + DEVICE_ARG, inputSchema: { provider: z.enum(['openrouter', 'nvidia', 'cloudflare']), model: z.string(), prompt: z.string(), maxTokens: z.number().int().min(1).max(1024).optional(), ...deviceSchema }, annotations: act },
+    (args, extra) => hands.call('provider_generate', args, auth, { signal: pickSignal(hooks.signal, extra?.signal) }));
   server.registerTool('hands_status', { description: 'Is the PC online, are hands on, and is Executive Guard live? Read-only.', inputSchema: {}, annotations: ro },
     async () => ({ content: [{ type: 'text', text: JSON.stringify(hands.status(), null, 2) }] }));
   server.registerTool('list_files', { description: TOOLS.list_files.description + DEVICE_ARG, inputSchema: { path: z.string(), glob: z.string().optional(), ...deviceSchema }, annotations: ro },
