@@ -92,8 +92,13 @@ export function createWakeRelay({
       messageId: Number(messageId),
       threadId: threadId == null ? null : Number(threadId),
       correlationId: correlationId || `corr_${createHash('sha256').update(`${tenantId}:${deviceId}:${seatId}:${messageId}`).digest('hex').slice(0, 16)}`,
+      issuedEnvelopeIds: new Set(),
+      lastEnvelopeId: null,
       acked: false,
       ackedAt: null,
+      ackStatus: null,
+      ackedEnvelopeId: null,
+      duplicateAckCount: 0,
       createdAt: now(),
     };
     list.push(rec);
@@ -125,6 +130,7 @@ export function createWakeRelay({
       });
       const envelope = signWakeEnvelope(signingKey, claims);
       rec.lastEnvelopeId = claims.envelopeId;
+      rec.issuedEnvelopeIds.add(claims.envelopeId);
       out.push(envelope);
     }
     return out;
@@ -152,12 +158,34 @@ export function createWakeRelay({
   function recordAck({ tenantId, deviceId, seatId, messageId, envelopeId, status = 'read' }) {
     const key = `${tenantId}:${deviceId}`;
     const list = recordsByDevice.get(key) || [];
-    const hit = list.find((r) => (envelopeId && r.lastEnvelopeId === envelopeId) || (r.seatId === seatId && r.messageId === Number(messageId)));
-    if (!hit) return false;
+    let hit = null;
+    if (envelopeId) {
+      hit = list.find((r) => r.issuedEnvelopeIds?.has(envelopeId) || r.lastEnvelopeId === envelopeId) || null;
+      if (hit) {
+        if ((seatId && hit.seatId !== seatId) || (messageId != null && Number(messageId) !== hit.messageId)) {
+          return { accepted: false, status: 409, reason: 'ack-mismatch' };
+        }
+      } else if (seatId && messageId != null) {
+        const byTarget = list.find((r) => r.seatId === seatId && r.messageId === Number(messageId)) || null;
+        if (byTarget && byTarget.issuedEnvelopeIds.size === 0) {
+          hit = byTarget;
+        } else if (byTarget) {
+          return { accepted: false, status: 409, reason: 'ack-envelope-mismatch' };
+        }
+      }
+    } else if (seatId && messageId != null) {
+      hit = list.find((r) => r.seatId === seatId && r.messageId === Number(messageId)) || null;
+    }
+    if (!hit) return { accepted: false, status: 404, reason: 'wake-not-found' };
+    if (hit.acked) {
+      hit.duplicateAckCount = (hit.duplicateAckCount || 0) + 1;
+      return { accepted: true, duplicate: true, status: 200 };
+    }
     hit.acked = true;
     hit.ackedAt = now();
     hit.ackStatus = String(status).slice(0, 32);
-    return true;
+    hit.ackedEnvelopeId = envelopeId || hit.lastEnvelopeId || null;
+    return { accepted: true, duplicate: false, status: 200 };
   }
 
   /**
@@ -222,7 +250,7 @@ export function createWakeRelay({
         sendJson(res, 200, { envelopes });
         return true;
       }
-      const ok = recordAck({
+      const ackRes = recordAck({
         tenantId: auth.identity.tenantId,
         deviceId: auth.identity.deviceId,
         seatId: parsedBody?.seatId,
@@ -230,7 +258,11 @@ export function createWakeRelay({
         envelopeId: parsedBody?.envelopeId,
         status: parsedBody?.status,
       });
-      sendJson(res, ok ? 200 : 404, { accepted: ok });
+      sendJson(res, ackRes.status || (ackRes.accepted ? 200 : 404), {
+        accepted: ackRes.accepted,
+        duplicate: Boolean(ackRes.duplicate),
+        ...(ackRes.reason ? { reason: ackRes.reason } : {}),
+      });
       return true;
     }
     return false;
@@ -257,6 +289,11 @@ export function createWakeRelay({
     recordAck,
     handleRequest,
     createRouter,
+    getRecord(tenantId, deviceId, seatId, messageId) {
+      const list = recordsByDevice.get(`${tenantId}:${deviceId}`) || [];
+      const hit = list.find((r) => r.seatId === seatId && r.messageId === Number(messageId));
+      return hit ? { ...hit, issuedEnvelopeIds: [...hit.issuedEnvelopeIds] } : null;
+    },
     pendingCount(tenantId, deviceId) {
       const list = recordsByDevice.get(`${tenantId}:${deviceId}`) || [];
       return list.filter((r) => !r.acked).length;

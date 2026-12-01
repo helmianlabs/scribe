@@ -63,6 +63,17 @@ export function createOutboundWakeClient({
   let lastConnectedAt = null;
   let lastError = null;
   let wsFailures = 0;
+  const inFlightAcks = new Map(); // envelopeId -> Promise<boolean>
+  const confirmedAckIds = new Set(); // bounded set of already-confirmed envelopeIds
+
+  function rememberConfirmedAck(envelopeId) {
+    if (!envelopeId) return;
+    confirmedAckIds.add(envelopeId);
+    if (confirmedAckIds.size > 2000) {
+      const oldest = confirmedAckIds.values().next().value;
+      if (oldest !== undefined) confirmedAckIds.delete(oldest);
+    }
+  }
 
   function setStatus(next, detail = {}) {
     state = next;
@@ -91,18 +102,35 @@ export function createOutboundWakeClient({
   }
 
   async function sendAck(ack) {
-    const res = await signedPost('/wake/v1/ack', {
-      envelopeId: ack.envelopeId,
-      correlationId: ack.correlationId,
-      seatId: ack.seatId,
-      messageId: ack.messageId,
-      status: ack.status || 'read',
-    });
-    if (res.ok) {
-      await onAckConfirmed(ack.envelopeId);
+    if (!ack || !ack.envelopeId) return false;
+    if (confirmedAckIds.has(ack.envelopeId)) {
+      await onAckConfirmed(ack.envelopeId, ack);
       return true;
     }
-    return false;
+    if (inFlightAcks.has(ack.envelopeId)) {
+      return inFlightAcks.get(ack.envelopeId);
+    }
+    const p = (async () => {
+      const res = await signedPost('/wake/v1/ack', {
+        envelopeId: ack.envelopeId,
+        correlationId: ack.correlationId,
+        seatId: ack.seatId,
+        messageId: ack.messageId,
+        status: ack.status || 'read',
+      });
+      if (res.ok) {
+        rememberConfirmedAck(ack.envelopeId);
+        await onAckConfirmed(ack.envelopeId, ack);
+        return true;
+      }
+      return false;
+    })();
+    inFlightAcks.set(ack.envelopeId, p);
+    try {
+      return await p;
+    } finally {
+      inFlightAcks.delete(ack.envelopeId);
+    }
   }
 
   async function flushPendingAcks() {

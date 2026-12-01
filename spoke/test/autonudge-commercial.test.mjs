@@ -62,6 +62,8 @@ import {
   createBrowserWakeAdapter,
   createDesktopWakeAdapter,
   createOpenWebUiLocalAdapter,
+  createScribeReceiptVerifier,
+  validateCorrelatedScribeReceipt,
   validateDesktopTemplate,
 } from '../src/autonudge/wake-adapters.mjs';
 import { createNativeMessageDecoder, encodeNativeMessage } from '../bin/autonudge-native-host.mjs';
@@ -82,12 +84,40 @@ function makeFakeScribeClient() {
       const m = messages.get(messageId);
       if (!m) return null;
       m.read = true;
-      reads.push({ agentName, messageId });
+      reads.push({ agentName, messageId, at: new Date().toISOString() });
       return { ...m };
     },
     async sendMessage(reply) {
-      replies.push(reply);
-      return { ok: true, id: 9000 + replies.length };
+      const id = 9000 + replies.length + 1;
+      replies.push({ ...reply, id });
+      return { ok: true, id };
+    },
+    async getMessageReceipts({ tenantId = null, agentName, seatId, messageId, threadId = null, correlationId = null, envelopeId = null }) {
+      const targetSeat = seatId || agentName;
+      const readHit = reads.find((r) => r.agentName === targetSeat && Number(r.messageId) === Number(messageId)) || null;
+      const replyHit = replies.find((r) => r.from === targetSeat && Number(r.replyTo) === Number(messageId)) || null;
+      return {
+        read: Boolean(readHit),
+        replied: Boolean(replyHit),
+        ...(tenantId ? { tenantId } : {}),
+        seatId: targetSeat,
+        messageId: Number(messageId),
+        ...(threadId != null ? { threadId: Number(threadId) } : {}),
+        ...(correlationId ? { correlationId } : {}),
+        ...(envelopeId ? { envelopeId } : {}),
+        kind: readHit ? 'read' : 'delivered',
+        at: readHit?.at || null,
+        ...(replyHit ? {
+          replyReceipt: {
+            messageId: replyHit.id,
+            replyTo: replyHit.replyTo,
+            from: replyHit.from,
+            threadId: replyHit.threadId ?? threadId ?? Number(messageId),
+            correlationId,
+          },
+        } : {}),
+        receipts: readHit ? [{ agent: targetSeat, messageId: Number(messageId), kind: 'read', at: readHit.at }] : [],
+      };
     },
     reads,
     replies,
@@ -337,6 +367,8 @@ test('THREAT 7, 8, 9, 10: duplicate suppression, offline/crash restart replay, a
     // Scenario A: Browser logged out -> does NOT ACK, stays pending, succeeds after user logs back in across restart!
     let loggedIn = false;
     const acks = [];
+    const browserScribe = makeFakeScribeClient();
+    browserScribe.seed({ id: 301, from: 'troy', subject: 'Logged-out retry', body: 'Check login recovery' });
     const buildBrowserEngine = () => createAutoNudgeEngine({
       tenantId: 'tenant-acme',
       deviceId: 'dev-pc-1',
@@ -346,9 +378,13 @@ test('THREAT 7, 8, 9, 10: duplicate suppression, offline/crash restart replay, a
       audit: createWakeAuditChain({ file: auditPath, now }),
       onAck: async (ack) => { acks.push(ack); return true; },
       adapters: [createBrowserWakeAdapter({
-        sendWakeToExtension: async () => (loggedIn
-          ? { ok: true, tabId: 42, messageRead: true, replySent: true }
-          : { ok: false, reason: 'browser-logged-out', detail: 'login screen' }),
+        sendWakeToExtension: async (payload) => {
+          if (!loggedIn) return { ok: false, reason: 'browser-logged-out', detail: 'login screen' };
+          const m = await browserScribe.readMessage({ agentName: payload.seatId, messageId: payload.messageId });
+          await browserScribe.sendMessage({ from: payload.seatId, to: m.from, replyTo: m.id, subject: 'Re: Logged-out retry', body: 'Recovered after login.' });
+          return { ok: true, tabId: 42, messageRead: false, replySent: false };
+        },
+        verifyReadState: createScribeReceiptVerifier(browserScribe),
       })],
       now,
     });
@@ -646,16 +682,18 @@ test('ACCEPTANCE (REQ 11): Browser + Desktop + OpenWebUI/Qwen + API Provider end
       if (msg.type === 'helmian:spoke-wake') browserWakeReceipts.push(msg);
     });
 
-    // 1. Browser adapter (uses live Named Pipe IPC + Guard extension -> Scribe read/reply)
+    // 1. Browser adapter (uses live Named Pipe IPC + Guard extension -> independent Scribe receipt verifier)
     const browserAdapter = createBrowserWakeAdapter({
       sendWakeToExtension: async (payload) => {
         const sent = ipcServer.broadcast(payload);
         assert.equal(sent, 1);
-        // Simulate browser AI reading Scribe mail & replying after Guard wakes its tab
+        // Simulate browser AI reading Scribe mail & replying after Guard wakes its tab;
+        // extension itself returns messageRead: false, replySent: false (tab submit NEVER proves Scribe state).
         const m = await scribe.readMessage({ agentName: payload.seatId, messageId: payload.messageId });
         await scribe.sendMessage({ from: payload.seatId, to: m.from, replyTo: m.id, subject: 'Re: Browser check', body: 'ChatGPT browser seat awake & replied.' });
-        return { ok: true, tabId: 9, messageRead: true, replySent: true };
+        return { ok: true, tabId: 9, messageRead: false, replySent: false };
       },
+      verifyReadState: createScribeReceiptVerifier(scribe),
     });
 
     // 2. Desktop adapter (constrained template, shell: false, zero --dangerously-skip-permissions)
@@ -962,6 +1000,267 @@ test('REGRESSION (#2002): desktop exit 0 never implies read, fails closed withou
     assert.equal(dup.ok, true);
     assert.equal(dup.outcome, 'duplicate-suppressed');
     assert.equal(ackCalls.length, 1, 'duplicate envelope must not send a duplicate ACK');
+  } finally {
+    await rm(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test('REGRESSION (#2017): independent correlated read/reply verification across ALL 4 adapter lanes (Browser, Desktop, OpenWebUI/Qwen, API Provider) + relay 409 mismatch & restart duplicate-ACK guard', async () => {
+  const { createDaemonRuntime } = await import('../bin/autonudge-spoke.mjs');
+  const tmpDir = await mkdtemp(join(tmpdir(), 'autonudge-reg-2017-'));
+  try {
+    // ── LANE 1: Browser adapter — DOM submit NEVER implies read/reply ──
+    let extCalls = 0;
+    const browserNoVerifier = createBrowserWakeAdapter({
+      sendWakeToExtension: async () => { extCalls += 1; return { ok: true, tabId: 1, messageRead: true, replySent: true }; },
+    });
+    const bNoVer = await browserNoVerifier.wake({ tenantId: 't1', seatId: 'chatgpt', messageId: 101, capability: WAKE_CAPABILITY }, { correlationId: 'c-b1' });
+    assert.equal(bNoVer.ok, false);
+    assert.equal(bNoVer.reason, 'verifier-missing');
+    assert.equal(extCalls, 0, 'must fail closed before touching browser extension when verifier is missing');
+
+    // Extension falsely claims messageRead:true, but Scribe receipt shows delivered-only -> fail closed!
+    const browserDeliveredOnly = createBrowserWakeAdapter({
+      sendWakeToExtension: async () => ({ ok: true, tabId: 2, messageRead: true, replySent: true }),
+      verifyReadState: async () => ({ read: false, kind: 'delivered', seatId: 'chatgpt', messageId: 101, correlationId: 'c-b2' }),
+    });
+    const bDeliv = await browserDeliveredOnly.wake({ tenantId: 't1', seatId: 'chatgpt', messageId: 101, capability: WAKE_CAPABILITY }, { correlationId: 'c-b2' });
+    assert.equal(bDeliv.ok, false);
+    assert.equal(bDeliv.reason, 'read-not-confirmed');
+
+    // Bare uncorrelated { read: true } without messageId/seatId -> fail closed!
+    const browserUncorr = createBrowserWakeAdapter({
+      sendWakeToExtension: async () => ({ ok: true, tabId: 3, messageRead: false, replySent: false }),
+      verifyReadState: async () => ({ read: true }),
+    });
+    const bUncorr = await browserUncorr.wake({ tenantId: 't1', seatId: 'chatgpt', messageId: 101, capability: WAKE_CAPABILITY }, { correlationId: 'c-b3' });
+    assert.equal(bUncorr.ok, false);
+    assert.equal(bUncorr.reason, 'receipt-uncorrelated');
+
+    // Mismatched seatId / messageId / correlationId -> fail closed!
+    const browserWrongSeat = createBrowserWakeAdapter({
+      sendWakeToExtension: async () => ({ ok: true, tabId: 4, messageRead: false, replySent: false }),
+      verifyReadState: async () => ({ read: true, seatId: 'claude.ai', messageId: 101, correlationId: 'c-b4' }),
+    });
+    assert.equal((await browserWrongSeat.wake({ tenantId: 't1', seatId: 'chatgpt', messageId: 101, capability: WAKE_CAPABILITY }, { correlationId: 'c-b4' })).reason, 'receipt-seat-mismatch');
+
+    // Correlated browser read + reply succeeds
+    const browserValid = createBrowserWakeAdapter({
+      sendWakeToExtension: async () => ({ ok: true, tabId: 5, messageRead: false, replySent: false }),
+      verifyReadState: async ({ seatId, messageId, correlationId }) => ({
+        read: true,
+        replied: true,
+        seatId,
+        messageId,
+        correlationId,
+        kind: 'read',
+        replyReceipt: { messageId: 9101, replyTo: messageId, from: seatId, correlationId },
+      }),
+    });
+    const bOk = await browserValid.wake({ tenantId: 't1', seatId: 'chatgpt', messageId: 101, capability: WAKE_CAPABILITY }, { correlationId: 'c-b5' });
+    assert.equal(bOk.ok, true);
+    assert.equal(bOk.messageRead, true);
+    assert.equal(bOk.replySent, true);
+    assert.equal(bOk.receipt.correlationId, 'c-b5');
+
+    // ── LANE 2: Desktop adapter — exit 0 false-success regression matrix ──
+    let desktopSpawns = 0;
+    const okSpawn = () => {
+      desktopSpawns += 1;
+      const child = new EventEmitter();
+      child.stdout = new EventEmitter();
+      child.stderr = new EventEmitter();
+      setImmediate(() => child.emit('close', 0));
+      return child;
+    };
+    const deskNoVer = createDesktopWakeAdapter({
+      templates: { codex: { executable: 'C:/Program Files/Codex/codex.exe', args: ['exec', '{{WAKE_PROMPT}}'] } },
+      spawnImpl: okSpawn,
+    });
+    assert.equal((await deskNoVer.wake({ seatId: 'codex', messageId: 201, capability: WAKE_CAPABILITY }, { correlationId: 'c-d1' })).reason, 'verifier-missing');
+    assert.equal(desktopSpawns, 0, 'desktop adapter must fail closed BEFORE spawning CLI when verifier is missing');
+
+    // exit 0 + delivered-only / bare { read: true } / mismatched replyTo -> all fail closed!
+    for (const [label, checkObj, expectedReason] of [
+      ['delivered-only', { read: true, kind: 'delivered', seatId: 'codex', messageId: 201, correlationId: 'c-d2' }, 'read-not-confirmed'],
+      ['bare-uncorrelated', { read: true }, 'receipt-uncorrelated'],
+      ['wrong-messageId', { read: true, seatId: 'codex', messageId: 999, correlationId: 'c-d2' }, 'receipt-message-mismatch'],
+      ['wrong-replyTo', { read: true, replied: true, seatId: 'codex', messageId: 201, correlationId: 'c-d2', replyReceipt: { replyTo: 999, from: 'codex' } }, 'receipt-reply-mismatch'],
+    ]) {
+      const dAdapter = createDesktopWakeAdapter({
+        templates: { codex: { executable: 'C:/Program Files/Codex/codex.exe', args: ['exec', '{{WAKE_PROMPT}}'] } },
+        spawnImpl: okSpawn,
+        verifyReadState: async () => checkObj,
+      });
+      const r = await dAdapter.wake({ seatId: 'codex', messageId: 201, capability: WAKE_CAPABILITY }, { correlationId: 'c-d2' });
+      assert.equal(r.ok, false, `desktop ${label} must fail closed`);
+      assert.equal(r.reason, expectedReason, `desktop ${label} reason mismatch`);
+    }
+
+    // ── LANE 3: OpenWebUI / Qwen local adapter — read/reply correlation ──
+    const okOwuiFetch = async () => ({
+      ok: true,
+      status: 200,
+      json: async () => ({ choices: [{ message: { content: 'Qwen verified reply' } }] }),
+    });
+    const wrongMsgOwui = createOpenWebUiLocalAdapter({
+      baseUrl: 'http://127.0.0.1:8187',
+      tokenProvider: async () => 'tok',
+      fetchImpl: okOwuiFetch,
+      scribeClient: {
+        readMessage: async () => ({ id: 999, from: 'troy', to: 'qwen', subject: 'Wrong', body: 'Mismatch' }),
+        sendMessage: async () => ({ ok: true, id: 9301 }),
+      },
+    });
+    assert.equal((await wrongMsgOwui.wake({ seatId: 'qwen', messageId: 301, capability: WAKE_CAPABILITY }, { correlationId: 'c-q1' })).reason, 'receipt-message-mismatch');
+
+    const failReplyOwui = createOpenWebUiLocalAdapter({
+      baseUrl: 'http://127.0.0.1:8187',
+      tokenProvider: async () => 'tok',
+      fetchImpl: okOwuiFetch,
+      scribeClient: {
+        readMessage: async () => ({ id: 301, from: 'troy', to: 'qwen', subject: 'Hi', body: 'Ping' }),
+        sendMessage: async () => ({ ok: false, error: 'scribe-write-503' }),
+      },
+    });
+    const rOwuiFail = await failReplyOwui.wake({ seatId: 'qwen', messageId: 301, capability: WAKE_CAPABILITY }, { correlationId: 'c-q2' });
+    assert.equal(rOwuiFail.ok, false);
+    assert.equal(rOwuiFail.reason, 'scribe-reply-failed');
+
+    const owuiScribe = makeFakeScribeClient();
+    owuiScribe.seed({ id: 302, from: 'troy', to: 'qwen', subject: 'Hi', body: 'Ping' });
+    const goodOwui = createOpenWebUiLocalAdapter({
+      baseUrl: 'http://127.0.0.1:8187',
+      tokenProvider: async () => 'tok',
+      fetchImpl: okOwuiFetch,
+      scribeClient: owuiScribe,
+    });
+    const rOwuiOk = await goodOwui.wake({ tenantId: 't1', seatId: 'qwen', messageId: 302, capability: WAKE_CAPABILITY }, { correlationId: 'c-q3' });
+    assert.equal(rOwuiOk.ok, true);
+    assert.equal(rOwuiOk.messageRead, true);
+    assert.equal(rOwuiOk.replySent, true);
+    assert.equal(rOwuiOk.receipt.seatId, 'qwen');
+    assert.equal(rOwuiOk.receipt.messageId, 302);
+    assert.equal(rOwuiOk.receipt.correlationId, 'c-q3');
+
+    // ── LANE 4: API Provider adapter (OpenRouter / Cloudflare / NVIDIA) ──
+    const stubModel = async ({ provider, model }) => ({ ok: true, output: 'API verified reply', source: provider, model, provenance: { gateway: provider, requestId: 'req-api-401' } });
+    const wrongMsgApi = createApiProviderWakeAdapter({
+      provider: 'nvidia',
+      seatModels: { 'nvidia-worker': 'meta/llama-3.1-8b-instruct' },
+      modelProviderFn: stubModel,
+      scribeClient: {
+        readMessage: async () => ({ id: 888, from: 'troy', to: 'nvidia-worker', subject: 'Wrong', body: 'Mismatch' }),
+        sendMessage: async () => ({ ok: true, id: 9401 }),
+      },
+    });
+    assert.equal((await wrongMsgApi.wake({ seatId: 'nvidia-worker', messageId: 401, capability: WAKE_CAPABILITY }, { correlationId: 'c-a1' })).reason, 'receipt-message-mismatch');
+
+    const mismatchReceiptApi = createApiProviderWakeAdapter({
+      provider: 'cloudflare',
+      seatModels: { 'cf-worker': '@cf/meta/llama-3.1-8b-instruct' },
+      modelProviderFn: stubModel,
+      scribeClient: {
+        readMessage: async () => ({ id: 402, from: 'troy', to: 'cf-worker', subject: 'Hi', body: 'Ping' }),
+        sendMessage: async () => ({ ok: true, id: 9402 }),
+      },
+      verifyReadState: async () => ({ read: true, seatId: 'cf-worker', messageId: 402, correlationId: 'wrong-corr' }),
+    });
+    assert.equal((await mismatchReceiptApi.wake({ seatId: 'cf-worker', messageId: 402, capability: WAKE_CAPABILITY }, { correlationId: 'c-a2' })).reason, 'receipt-correlation-mismatch');
+
+    const apiScribe = makeFakeScribeClient();
+    apiScribe.seed({ id: 403, from: 'troy', to: 'cf-worker', subject: 'Hi', body: 'Ping' });
+    const goodApi = createApiProviderWakeAdapter({
+      provider: 'cloudflare',
+      seatModels: { 'cf-worker': '@cf/meta/llama-3.1-8b-instruct' },
+      modelProviderFn: stubModel,
+      scribeClient: apiScribe,
+    });
+    const rApiOk = await goodApi.wake({ tenantId: 't1', seatId: 'cf-worker', messageId: 403, capability: WAKE_CAPABILITY }, { correlationId: 'c-a3' });
+    assert.equal(rApiOk.ok, true);
+    assert.equal(rApiOk.messageRead, true);
+    assert.equal(rApiOk.replySent, true);
+    assert.equal(rApiOk.receipt.seatId, 'cf-worker');
+    assert.equal(rApiOk.receipt.messageId, 403);
+    assert.equal(rApiOk.receipt.correlationId, 'c-a3');
+
+    // ── Relay 409 ACK mismatch + daemon restart duplicate-ACK suppression ──
+    const relayKey = createRelaySigningKey();
+    const deviceRegistry = createDeviceRegistry();
+    const relay = createWakeRelay({ signingKey: relayKey, deviceRegistry, pollWaitMs: 25 });
+    const idPath = join(tmpDir, 'dev-id.json');
+    const enrolled = await enrollDeviceIdentity({ tenantId: 'tenant-2017', deviceId: 'dev-2017', storePath: idPath });
+    await deviceRegistry.enroll(enrolled);
+    const deviceIdentity = await loadDeviceIdentity({ storePath: idPath });
+
+    relay.enqueueScribeEvent({ tenantId: 'tenant-2017', deviceId: 'dev-2017', seatId: 'codex', provider: 'desktop', messageId: 501 });
+    const envs = await relay.waitForEnvelopes({ tenantId: 'tenant-2017', deviceId: 'dev-2017', waitMs: 0 });
+    assert.equal(envs.length, 1);
+    const vEnv = verifyWakeEnvelope({ publicKeyX: relayKey.publicKeyX, envelope: envs[0], expectedTenantId: 'tenant-2017', expectedDeviceId: 'dev-2017' });
+    assert.equal(vEnv.ok, true);
+
+    // Mismatched seatId on ACK -> 409 ack-mismatch
+    const badAck = relay.recordAck({
+      tenantId: 'tenant-2017',
+      deviceId: 'dev-2017',
+      seatId: 'wrong-seat',
+      messageId: 501,
+      envelopeId: vEnv.claims.envelopeId,
+      status: 'read',
+    });
+    assert.equal(badAck.accepted, false);
+    assert.equal(badAck.status, 409);
+    assert.equal(badAck.reason, 'ack-mismatch');
+
+    // Full daemon runtime with persisted store confirms ACK once and suppresses duplicate ACKs even across restart
+    const storePath = join(tmpDir, 'daemon-state.json');
+    const auditPath = join(tmpDir, 'daemon-audit.jsonl');
+    let ackPosts = 0;
+    const makeRt = () => createDaemonRuntime({
+      cfg: {
+        relayUrl: 'https://relay.example.invalid',
+        relayPublicKeyX: relayKey.publicKeyX,
+        relayKeyId: relayKey.keyId,
+        policy: makeEnabledPolicy({
+          allowedTenants: ['tenant-2017'],
+          allowedSeats: ['codex'],
+          seats: { codex: { enabled: true, provider: 'desktop', cooldownMs: 0 } },
+        }),
+        desktopTemplates: { codex: { executable: 'C:/Program Files/Codex/codex.exe', args: ['exec', '{{WAKE_PROMPT}}'] } },
+      },
+      deviceIdentity,
+      store: createDurableWakeStore({ path: storePath }),
+      audit: createWakeAuditChain({ file: auditPath }),
+      spawnImpl: okSpawn,
+      verifyReadState: async ({ seatId, messageId, correlationId }) => ({ read: true, replied: true, seatId, messageId, correlationId, kind: 'read' }),
+      fetchImpl: async (url, init) => {
+        if (String(url).endsWith('/wake/v1/ack')) {
+          ackPosts += 1;
+          const body = JSON.parse(init.body);
+          const rec = relay.recordAck({ tenantId: 'tenant-2017', deviceId: 'dev-2017', ...body });
+          return { ok: rec.accepted, status: rec.status, async json() { return rec; } };
+        }
+        return { ok: true, status: 204, async json() { return {}; } };
+      },
+    });
+    const rt1 = makeRt();
+    const w1 = await rt1.engine.handleWakeEnvelope(envs[0]);
+    assert.equal(w1.ok, true);
+    assert.equal(ackPosts, 1);
+    assert.equal(relay.pendingCount('tenant-2017', 'dev-2017'), 0);
+
+    // Simulated process restart: re-calling confirmAck or re-delivering same envelope produces 0 duplicate ACKs & 1 audit 'acked' row
+    const rt2 = makeRt();
+    const confirmAgain = await rt2.engine.confirmAck(vEnv.claims.envelopeId);
+    assert.equal(confirmAgain.duplicate, true);
+    assert.equal(ackPosts, 1);
+    const ackAuditRows = verifyAuditChain(auditPath);
+    assert.equal(ackAuditRows.ok, true);
+    const parsedAudit = (await readFile(auditPath, 'utf8')).trim().split(/\r?\n/).map((l) => JSON.parse(l));
+    assert.equal(parsedAudit.filter((r) => r.stage === 'acked').length, 1);
+
+    // Direct sanity check on validateCorrelatedScribeReceipt export
+    assert.equal(validateCorrelatedScribeReceipt({ read: true, seatId: 'codex', messageId: 1 }, { seatId: 'codex', messageId: 1 }).ok, true);
   } finally {
     await rm(tmpDir, { recursive: true, force: true });
   }

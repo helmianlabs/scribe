@@ -109,9 +109,261 @@ export function buildUntrustedMailPrompt({ seatId, message }) {
   return `${system}\n\n${user}`;
 }
 
+export const VALID_READ_RECEIPT_KINDS = Object.freeze(['read', 'ack']);
+
+/**
+ * Fail-closed validator for a correlated Scribe read/reply receipt.
+ * Ensures a desktop exit 0 or browser DOM submit can NEVER imply read/reply:
+ * - Rejects null/empty/uncorrelated `{ read: true }` lacking messageId + seatId/agent
+ * - Requires exact match on messageId and seatId/agent
+ * - Enforces match on correlationId, tenantId, threadId, envelopeId when present
+ * - Rejects non-read receipt kinds such as `delivered` or `waiting`
+ * - Validates reply correlation strictly when `replied: true` or `replyReceipt` is provided
+ */
+export function validateCorrelatedScribeReceipt(check, expected = {}) {
+  const expectedMessageId = Number(expected.messageId);
+  const expectedSeatId = String(expected.seatId || '');
+  const expectedTenantId = expected.tenantId ? String(expected.tenantId) : null;
+  const expectedThreadId = expected.threadId == null ? null : Number(expected.threadId);
+  const expectedCorrelationId = expected.correlationId ? String(expected.correlationId) : null;
+  const expectedEnvelopeId = expected.envelopeId ? String(expected.envelopeId) : null;
+
+  if (!check || typeof check !== 'object') {
+    return { ok: false, retryable: true, reason: 'read-not-confirmed', detail: 'no Scribe receipt returned by verifier' };
+  }
+
+  const nestedReceipt = check.receipt && typeof check.receipt === 'object' ? check.receipt : null;
+  const receiptsList = Array.isArray(check.receipts) ? check.receipts : null;
+
+  let matchedEntry = null;
+  if (receiptsList) {
+    for (const entry of receiptsList) {
+      if (!entry || typeof entry !== 'object') continue;
+      const entrySeat = entry.seatId ?? entry.agent ?? null;
+      const entryMsg = entry.messageId ?? entry.message_id ?? check.messageId ?? check.message_id ?? null;
+      const entryKind = String(entry.kind || '').toLowerCase();
+      if (
+        entrySeat === expectedSeatId
+        && Number(entryMsg) === expectedMessageId
+        && VALID_READ_RECEIPT_KINDS.includes(entryKind)
+      ) {
+        matchedEntry = entry;
+        break;
+      }
+    }
+  }
+
+  // Check explicit correlation mismatches FIRST so callers receive specific diagnostic reasons.
+  const rawCorrelationId = nestedReceipt?.correlationId ?? check.correlationId;
+  if (expectedCorrelationId && rawCorrelationId != null && String(rawCorrelationId) !== expectedCorrelationId) {
+    return {
+      ok: false,
+      retryable: true,
+      reason: 'receipt-correlation-mismatch',
+      detail: `expected correlationId ${expectedCorrelationId}, got ${String(rawCorrelationId)}`,
+    };
+  }
+
+  const rawMessageId = nestedReceipt?.messageId ?? nestedReceipt?.message_id ?? check.messageId ?? check.message_id ?? matchedEntry?.messageId ?? matchedEntry?.message_id;
+  if (rawMessageId != null && Number(rawMessageId) !== expectedMessageId) {
+    return {
+      ok: false,
+      retryable: true,
+      reason: 'receipt-message-mismatch',
+      detail: `expected messageId ${expectedMessageId}, got ${String(rawMessageId)}`,
+    };
+  }
+
+  const rawSeatId = nestedReceipt?.seatId ?? nestedReceipt?.agent ?? check.seatId ?? check.agent ?? matchedEntry?.seatId ?? matchedEntry?.agent;
+  if (rawSeatId != null && String(rawSeatId) !== expectedSeatId) {
+    return {
+      ok: false,
+      retryable: true,
+      reason: 'receipt-seat-mismatch',
+      detail: `expected seatId ${expectedSeatId}, got ${String(rawSeatId)}`,
+    };
+  }
+
+  const rawTenantId = nestedReceipt?.tenantId ?? check.tenantId ?? matchedEntry?.tenantId;
+  if (expectedTenantId && rawTenantId != null && String(rawTenantId) !== expectedTenantId) {
+    return {
+      ok: false,
+      retryable: true,
+      reason: 'receipt-tenant-mismatch',
+      detail: `expected tenantId ${expectedTenantId}, got ${String(rawTenantId)}`,
+    };
+  }
+
+  const rawThreadId = nestedReceipt?.threadId ?? nestedReceipt?.thread_id ?? check.threadId ?? check.thread_id;
+  if (expectedThreadId != null && rawThreadId != null && Number(rawThreadId) !== expectedThreadId) {
+    return {
+      ok: false,
+      retryable: true,
+      reason: 'receipt-thread-mismatch',
+      detail: `expected threadId ${expectedThreadId}, got ${String(rawThreadId)}`,
+    };
+  }
+
+  const rawEnvelopeId = nestedReceipt?.envelopeId ?? check.envelopeId;
+  if (expectedEnvelopeId && rawEnvelopeId != null && String(rawEnvelopeId) !== expectedEnvelopeId) {
+    return {
+      ok: false,
+      retryable: true,
+      reason: 'receipt-envelope-mismatch',
+      detail: `expected envelopeId ${expectedEnvelopeId}, got ${String(rawEnvelopeId)}`,
+    };
+  }
+
+  // Receipt kind must prove read/ack, NEVER delivered-only or waiting.
+  const rawKind = nestedReceipt?.kind ?? check.receiptKind ?? check.kind ?? matchedEntry?.kind ?? null;
+  if (rawKind != null && !VALID_READ_RECEIPT_KINDS.includes(String(rawKind).toLowerCase())) {
+    return {
+      ok: false,
+      retryable: true,
+      reason: 'read-not-confirmed',
+      detail: `Scribe receipt kind "${String(rawKind)}" does not prove message read`,
+    };
+  }
+
+  const hasReadProof = matchedEntry
+    ? check.read !== false
+    : check.read === true;
+
+  if (!hasReadProof) {
+    return {
+      ok: false,
+      retryable: true,
+      reason: 'read-not-confirmed',
+      detail: 'Scribe read state not confirmed for correlated message',
+    };
+  }
+
+  // Fail closed on bare `{ read: true }` without explicit messageId + (seatId/agent or correlationId) correlation.
+  if (rawMessageId == null) {
+    return {
+      ok: false,
+      retryable: true,
+      reason: 'receipt-uncorrelated',
+      detail: 'Scribe receipt missing required messageId correlation field',
+    };
+  }
+  if ((rawSeatId == null || String(rawSeatId).trim() === '') && !rawCorrelationId) {
+    return {
+      ok: false,
+      retryable: true,
+      reason: 'receipt-uncorrelated',
+      detail: 'Scribe receipt missing required seatId/agent or correlationId correlation field',
+    };
+  }
+
+  // Reply is NEVER implied from exit code or read receipt; validate reply correlation when claimed.
+  let replySent = false;
+  const replyReceipt = check.replyReceipt && typeof check.replyReceipt === 'object' ? check.replyReceipt : null;
+  if (check.replied === true || replyReceipt) {
+    const replyTo = replyReceipt?.replyTo ?? replyReceipt?.reply_to ?? check.replyTo ?? check.reply_to;
+    const replyFrom = replyReceipt?.from ?? replyReceipt?.seatId ?? check.replyFrom;
+    const replyThread = replyReceipt?.threadId ?? replyReceipt?.thread_id ?? check.replyThreadId;
+    const replyCorr = replyReceipt?.correlationId ?? check.replyCorrelationId;
+    const replyMsgId = replyReceipt?.messageId ?? replyReceipt?.id ?? check.replyMessageId;
+
+    if (replyTo != null && Number(replyTo) !== expectedMessageId) {
+      return {
+        ok: false,
+        retryable: true,
+        reason: 'receipt-reply-mismatch',
+        detail: `expected replyTo ${expectedMessageId}, got ${String(replyTo)}`,
+      };
+    }
+    if (replyFrom != null && String(replyFrom) !== expectedSeatId) {
+      return {
+        ok: false,
+        retryable: true,
+        reason: 'receipt-reply-mismatch',
+        detail: `expected replyFrom ${expectedSeatId}, got ${String(replyFrom)}`,
+      };
+    }
+    if (expectedThreadId != null && replyThread != null && Number(replyThread) !== expectedThreadId) {
+      return {
+        ok: false,
+        retryable: true,
+        reason: 'receipt-reply-mismatch',
+        detail: `expected replyThreadId ${expectedThreadId}, got ${String(replyThread)}`,
+      };
+    }
+    if (expectedCorrelationId && replyCorr != null && String(replyCorr) !== expectedCorrelationId) {
+      return {
+        ok: false,
+        retryable: true,
+        reason: 'receipt-reply-mismatch',
+        detail: `expected replyCorrelationId ${expectedCorrelationId}, got ${String(replyCorr)}`,
+      };
+    }
+    if (replyMsgId != null && (!Number.isSafeInteger(Number(replyMsgId)) || Number(replyMsgId) < 1)) {
+      return {
+        ok: false,
+        retryable: true,
+        reason: 'receipt-reply-mismatch',
+        detail: `invalid replyMessageId ${String(replyMsgId)}`,
+      };
+    }
+    replySent = true;
+  }
+
+  return {
+    ok: true,
+    messageRead: true,
+    replySent,
+    receipt: Object.freeze({
+      tenantId: rawTenantId ?? expectedTenantId ?? null,
+      seatId: expectedSeatId,
+      messageId: expectedMessageId,
+      threadId: rawThreadId != null ? Number(rawThreadId) : expectedThreadId,
+      correlationId: rawCorrelationId ?? expectedCorrelationId ?? null,
+      kind: rawKind ? String(rawKind).toLowerCase() : 'read',
+      at: nestedReceipt?.at ?? matchedEntry?.at ?? check.readAt ?? check.at ?? null,
+      replySent,
+    }),
+  };
+}
+
+/**
+ * Create a correlated Scribe receipt verifier backed by a scribeClient exposing
+ * `getMessageReceipts({ tenantId, agentName, seatId, messageId, threadId, correlationId, envelopeId })`.
+ */
+export function createScribeReceiptVerifier(scribeClient, { pollAttempts = 1, pollIntervalMs = 0 } = {}) {
+  if (!scribeClient || typeof scribeClient.getMessageReceipts !== 'function') {
+    throw new TypeError('createScribeReceiptVerifier requires scribeClient.getMessageReceipts');
+  }
+  const attempts = Math.max(1, Number(pollAttempts) || 1);
+  const interval = Math.max(0, Number(pollIntervalMs) || 0);
+
+  return async function verifyReadState(query) {
+    let last = null;
+    for (let i = 0; i < attempts; i += 1) {
+      last = await scribeClient.getMessageReceipts({
+        tenantId: query.tenantId ?? null,
+        agentName: query.seatId,
+        seatId: query.seatId,
+        messageId: query.messageId,
+        threadId: query.threadId ?? null,
+        correlationId: query.correlationId ?? null,
+        envelopeId: query.envelopeId ?? null,
+      });
+      const validated = validateCorrelatedScribeReceipt(last, query);
+      if (validated.ok || validated.reason.startsWith('receipt-')) return last;
+      if (i + 1 < attempts && interval > 0) {
+        await new Promise((r) => setTimeout(r, interval));
+      }
+    }
+    return last;
+  };
+}
+
 /**
  * 1. Browser WakeAdapter — wakes browser AI seats through the Guard extension
  * over the ACL-hardened local IPC / Native Messaging bridge (zero TCP ports).
+ * Never treats a DOM nudge submit as proof of read/reply: requires a correlated
+ * Scribe receipt verifier (fail-closed if verifier is missing).
  */
 export function createBrowserWakeAdapter({
   id = 'browser-guard-ipc',
@@ -133,6 +385,9 @@ export function createBrowserWakeAdapter({
     provider: 'browser',
     kind: 'browser',
     async checkHealth() {
+      if (typeof verifyReadState !== 'function') {
+        return { ok: false, id, provider: 'browser', reason: 'verifier-missing', seats: Object.keys(sitesBySeat) };
+      }
       return { ok: true, id, provider: 'browser', seats: Object.keys(sitesBySeat) };
     },
     canWake(seatId) {
@@ -144,6 +399,14 @@ export function createBrowserWakeAdapter({
       }
       const site = sitesBySeat[verifiedWake.seatId];
       if (!site) return { ok: false, retryable: false, reason: 'unknown-browser-seat' };
+      if (typeof verifyReadState !== 'function') {
+        return {
+          ok: false,
+          retryable: false,
+          reason: 'verifier-missing',
+          detail: 'browser seat requires a correlated Scribe receipt verifier',
+        };
+      }
       // Pass ONLY the signed wake envelope + site/correlation metadata (no body/prompt/secrets).
       const res = await sendWakeToExtension({
         type: 'helmian:spoke-wake',
@@ -157,24 +420,38 @@ export function createBrowserWakeAdapter({
       });
       if (!res || !res.ok) {
         const reason = res?.reason || 'extension-unavailable';
-        const retryable = ['busy', 'browser-logged-out', 'tab-unavailable', 'extension-unavailable'].includes(reason);
+        const retryable = ['busy', 'browser-logged-out', 'tab-unavailable', 'extension-unavailable', 'browser-ipc-not-connected'].includes(reason);
         return { ok: false, retryable, reason, detail: res?.detail || reason };
       }
-      let readConfirmed = res.messageRead === true;
-      let replyConfirmed = res.replySent === true;
-      if (!readConfirmed && typeof verifyReadState === 'function') {
-        const check = await verifyReadState({ seatId: verifiedWake.seatId, messageId: verifiedWake.messageId });
-        readConfirmed = check?.read === true;
-        replyConfirmed = replyConfirmed || check?.replied === true;
+      const expected = {
+        tenantId: verifiedWake.tenantId || null,
+        seatId: verifiedWake.seatId,
+        messageId: verifiedWake.messageId,
+        threadId: verifiedWake.threadId ?? null,
+        correlationId: ctx?.correlationId || verifiedWake.correlationId || null,
+        envelopeId: verifiedWake.envelopeId || null,
+      };
+      let check;
+      try {
+        check = await verifyReadState(expected);
+      } catch (err) {
+        return {
+          ok: false,
+          retryable: true,
+          reason: 'receipt-verification-error',
+          detail: err?.message || String(err),
+        };
       }
-      if (!readConfirmed) {
-        return { ok: false, retryable: true, reason: 'read-not-confirmed', detail: 'browser woke tab but Scribe read state not confirmed yet' };
+      const validated = validateCorrelatedScribeReceipt(check, expected);
+      if (!validated.ok) {
+        return { ok: false, retryable: validated.retryable, reason: validated.reason, detail: validated.detail };
       }
       return {
         ok: true,
         messageRead: true,
-        replySent: replyConfirmed,
-        detail: { site, tabId: res.tabId ?? null },
+        replySent: validated.replySent,
+        receipt: validated.receipt,
+        detail: { site, tabId: res.tabId ?? null, correlationId: validated.receipt.correlationId },
       };
     },
   };
@@ -184,6 +461,11 @@ export function createBrowserWakeAdapter({
  * 2. Desktop WakeAdapter — signals or spawns approved local CLI seat using
  * constrained command templates, shell: false, NEVER --dangerously-skip-permissions,
  * and NEVER arbitrary shell or untrusted message fields from relay.
+ *
+ * FAIL-CLOSED RECEIPT INVARIANT:
+ * Process exit 0 NEVER implies read or reply. A correlated Scribe receipt
+ * verifier (`verifyReadState`) is mandatory; if missing, wake fails closed
+ * without spawning the CLI.
  */
 export function createDesktopWakeAdapter({
   id = 'desktop-constrained-cli',
@@ -201,6 +483,9 @@ export function createDesktopWakeAdapter({
     provider: 'desktop',
     kind: 'desktop',
     async checkHealth() {
+      if (typeof verifyReadState !== 'function') {
+        return { ok: false, id, provider: 'desktop', reason: 'verifier-missing', seats: Object.keys(validated) };
+      }
       return { ok: true, id, provider: 'desktop', seats: Object.keys(validated) };
     },
     canWake(seatId) {
@@ -267,33 +552,41 @@ export function createDesktopWakeAdapter({
         return { ok: false, retryable: true, reason: runResult.reason, detail: runResult.error };
       }
 
-      const check = await verifyReadState({
+      const expected = {
+        tenantId: verifiedWake.tenantId || null,
         seatId: verifiedWake.seatId,
         messageId: verifiedWake.messageId,
-        correlationId: context?.correlationId || null,
-      });
-      if (check?.correlationId != null && context?.correlationId && check.correlationId !== context.correlationId) {
+        threadId: verifiedWake.threadId ?? null,
+        correlationId: context?.correlationId || verifiedWake.correlationId || null,
+        envelopeId: verifiedWake.envelopeId || null,
+      };
+      let check;
+      try {
+        check = await verifyReadState({ ...expected, exitCode: 0 });
+      } catch (err) {
         return {
           ok: false,
           retryable: true,
-          reason: 'receipt-correlation-mismatch',
-          detail: `expected correlationId ${context.correlationId}, got ${check.correlationId}`,
+          reason: 'receipt-verification-error',
+          detail: err?.message || String(err),
         };
       }
-      if (check?.messageId != null && Number(check.messageId) !== Number(verifiedWake.messageId)) {
+      const validatedReceipt = validateCorrelatedScribeReceipt(check, expected);
+      if (!validatedReceipt.ok) {
         return {
           ok: false,
-          retryable: true,
-          reason: 'receipt-message-mismatch',
-          detail: `expected messageId ${verifiedWake.messageId}, got ${check.messageId}`,
+          retryable: validatedReceipt.retryable,
+          reason: validatedReceipt.reason,
+          detail: `desktop seat exited 0: ${validatedReceipt.detail}`,
         };
       }
-      const messageRead = check?.read === true;
-      const replySent = check?.replied === true;
-      if (!messageRead) {
-        return { ok: false, retryable: true, reason: 'read-not-confirmed', detail: 'desktop seat exited 0 but Scribe read state not confirmed' };
-      }
-      return { ok: true, messageRead, replySent, detail: { exitCode: 0, correlationId: check?.correlationId || context?.correlationId || null } };
+      return {
+        ok: true,
+        messageRead: true,
+        replySent: validatedReceipt.replySent,
+        receipt: validatedReceipt.receipt,
+        detail: { exitCode: 0, correlationId: validatedReceipt.receipt.correlationId },
+      };
     },
   };
 }
@@ -309,6 +602,7 @@ export function createOpenWebUiLocalAdapter({
   model = 'qwen3.5:4b',
   tokenProvider,
   scribeClient,
+  verifyReadState = null,
   fetchImpl = fetch,
   seats = ['qwen'],
 } = {}) {
@@ -319,6 +613,9 @@ export function createOpenWebUiLocalAdapter({
   if (!scribeClient || typeof scribeClient.readMessage !== 'function' || typeof scribeClient.sendMessage !== 'function') {
     throw new TypeError('OpenWebUiLocalAdapter requires scribeClient with readMessage and sendMessage');
   }
+  const receiptVerifier = typeof verifyReadState === 'function'
+    ? verifyReadState
+    : (typeof scribeClient.getMessageReceipts === 'function' ? createScribeReceiptVerifier(scribeClient) : null);
 
   return {
     id,
@@ -342,6 +639,22 @@ export function createOpenWebUiLocalAdapter({
       const msg = await scribeClient.readMessage({ agentName: verifiedWake.seatId, messageId: verifiedWake.messageId });
       if (!msg || !msg.id) {
         return { ok: false, retryable: true, reason: 'scribe-read-failed', detail: 'could not read message from Scribe' };
+      }
+      if (Number(msg.id) !== Number(verifiedWake.messageId)) {
+        return {
+          ok: false,
+          retryable: true,
+          reason: 'receipt-message-mismatch',
+          detail: `expected messageId ${verifiedWake.messageId}, got ${String(msg.id)}`,
+        };
+      }
+      if (msg.to && msg.to !== 'all' && String(msg.to) !== String(verifiedWake.seatId)) {
+        return {
+          ok: false,
+          retryable: true,
+          reason: 'receipt-seat-mismatch',
+          detail: `expected seatId ${verifiedWake.seatId}, got ${String(msg.to)}`,
+        };
       }
       const token = typeof tokenProvider === 'function' ? await tokenProvider() : null;
       if (!token) {
@@ -370,16 +683,84 @@ export function createOpenWebUiLocalAdapter({
       if (typeof replyText !== 'string' || !replyText.trim()) {
         return { ok: false, retryable: true, reason: 'openwebui-empty-reply', messageRead: true };
       }
-      await scribeClient.sendMessage({
+      const replyThreadId = verifiedWake.threadId ?? msg.thread_id ?? msg.id;
+      const sent = await scribeClient.sendMessage({
         from: verifiedWake.seatId,
         to: msg.from,
         replyTo: msg.id,
-        threadId: verifiedWake.threadId ?? msg.thread_id ?? msg.id,
+        threadId: replyThreadId,
         subject: `Re: ${String(msg.subject || 'Scribe message').slice(0, 140)}`,
         body: replyText.slice(0, 8000),
         provenance: { gateway: 'openwebui-local', model, correlationId: verifiedWake.correlationId },
       });
-      return { ok: true, messageRead: true, replySent: true, detail: { model, replyLength: replyText.length } };
+      if (!sent || sent.ok === false || sent.error) {
+        return {
+          ok: false,
+          retryable: true,
+          reason: 'scribe-reply-failed',
+          detail: sent?.error || 'Scribe sendMessage failed to confirm reply',
+          messageRead: true,
+        };
+      }
+      const replyMessageId = sent.id ?? sent.message_id ?? sent.messageId ?? null;
+      const expected = {
+        tenantId: verifiedWake.tenantId || null,
+        seatId: verifiedWake.seatId,
+        messageId: verifiedWake.messageId,
+        threadId: verifiedWake.threadId ?? msg.thread_id ?? null,
+        correlationId: context?.correlationId || verifiedWake.correlationId || null,
+        envelopeId: verifiedWake.envelopeId || null,
+      };
+      let rawCheck;
+      if (receiptVerifier) {
+        try {
+          rawCheck = await receiptVerifier(expected);
+        } catch (err) {
+          return {
+            ok: false,
+            retryable: true,
+            reason: 'receipt-verification-error',
+            detail: err?.message || String(err),
+          };
+        }
+      } else {
+        rawCheck = {
+          read: true,
+          replied: true,
+          seatId: verifiedWake.seatId,
+          messageId: Number(msg.id),
+          threadId: expected.threadId,
+          correlationId: expected.correlationId,
+          kind: 'read',
+          replyReceipt: {
+            replyTo: Number(msg.id),
+            from: verifiedWake.seatId,
+            threadId: replyThreadId,
+            correlationId: expected.correlationId,
+            ...(replyMessageId != null ? { messageId: replyMessageId } : {}),
+          },
+        };
+      }
+      const validated = validateCorrelatedScribeReceipt(rawCheck, expected);
+      if (!validated.ok) {
+        return { ok: false, retryable: validated.retryable, reason: validated.reason, detail: validated.detail };
+      }
+      const replyConfirmed = validated.replySent || (replyMessageId != null && Number.isSafeInteger(Number(replyMessageId)) && Number(replyMessageId) >= 1);
+      if (!replyConfirmed) {
+        return {
+          ok: false,
+          retryable: true,
+          reason: 'reply-not-confirmed',
+          detail: 'OpenWebUI adapter sent reply but Scribe reply correlation was not confirmed',
+        };
+      }
+      return {
+        ok: true,
+        messageRead: true,
+        replySent: true,
+        receipt: validated.receipt,
+        detail: { model, replyLength: replyText.length, replyMessageId, correlationId: validated.receipt.correlationId },
+      };
     },
   };
 }
@@ -396,6 +777,7 @@ export function createApiProviderWakeAdapter({
   connections = {},
   seatModels = {}, // seatId -> allowlisted model id
   scribeClient,
+  verifyReadState = null,
   fetchImpl = fetch,
   now = Date.now,
   budgetStore = null,
@@ -408,6 +790,9 @@ export function createApiProviderWakeAdapter({
   if (!scribeClient || typeof scribeClient.readMessage !== 'function' || typeof scribeClient.sendMessage !== 'function') {
     throw new TypeError('ApiProviderWakeAdapter requires scribeClient with readMessage and sendMessage');
   }
+  const receiptVerifier = typeof verifyReadState === 'function'
+    ? verifyReadState
+    : (typeof scribeClient.getMessageReceipts === 'function' ? createScribeReceiptVerifier(scribeClient) : null);
   // Compose Codex's model-providers.mjs directly — zero duplicate rewrite!
   const generateModel = modelProviderFn || createModelProviders({ connections, fetchImpl, now, budgetStore });
   const wakeProviderName = `api-${provider}`;
@@ -433,6 +818,22 @@ export function createApiProviderWakeAdapter({
       if (!msg || !msg.id) {
         return { ok: false, retryable: true, reason: 'scribe-read-failed' };
       }
+      if (Number(msg.id) !== Number(verifiedWake.messageId)) {
+        return {
+          ok: false,
+          retryable: true,
+          reason: 'receipt-message-mismatch',
+          detail: `expected messageId ${verifiedWake.messageId}, got ${String(msg.id)}`,
+        };
+      }
+      if (msg.to && msg.to !== 'all' && String(msg.to) !== String(verifiedWake.seatId)) {
+        return {
+          ok: false,
+          retryable: true,
+          reason: 'receipt-seat-mismatch',
+          detail: `expected seatId ${verifiedWake.seatId}, got ${String(msg.to)}`,
+        };
+      }
 
       const prompt = buildUntrustedMailPrompt({ seatId: verifiedWake.seatId, message: msg });
       const gen = await generateModel({ provider, model, prompt, maxTokens });
@@ -447,21 +848,84 @@ export function createApiProviderWakeAdapter({
         model: gen.model || model,
         correlationId: verifiedWake.correlationId,
       };
-      await scribeClient.sendMessage({
+      const replyThreadId = verifiedWake.threadId ?? msg.thread_id ?? msg.id;
+      const sent = await scribeClient.sendMessage({
         from: verifiedWake.seatId,
         to: msg.from,
         replyTo: msg.id,
-        threadId: verifiedWake.threadId ?? msg.thread_id ?? msg.id,
+        threadId: replyThreadId,
         subject: `Re: ${String(msg.subject || 'Scribe message').slice(0, 140)}`,
         body: String(gen.output || '').slice(0, 8000),
         source: gen.source || provider,
         provenance,
       });
+      if (!sent || sent.ok === false || sent.error) {
+        return {
+          ok: false,
+          retryable: true,
+          reason: 'scribe-reply-failed',
+          detail: sent?.error || 'Scribe sendMessage failed to confirm reply',
+          messageRead: true,
+        };
+      }
+      const replyMessageId = sent.id ?? sent.message_id ?? sent.messageId ?? null;
+      const expected = {
+        tenantId: verifiedWake.tenantId || null,
+        seatId: verifiedWake.seatId,
+        messageId: verifiedWake.messageId,
+        threadId: verifiedWake.threadId ?? msg.thread_id ?? null,
+        correlationId: context?.correlationId || verifiedWake.correlationId || null,
+        envelopeId: verifiedWake.envelopeId || null,
+      };
+      let rawCheck;
+      if (receiptVerifier) {
+        try {
+          rawCheck = await receiptVerifier(expected);
+        } catch (err) {
+          return {
+            ok: false,
+            retryable: true,
+            reason: 'receipt-verification-error',
+            detail: err?.message || String(err),
+          };
+        }
+      } else {
+        rawCheck = {
+          read: true,
+          replied: true,
+          seatId: verifiedWake.seatId,
+          messageId: Number(msg.id),
+          threadId: expected.threadId,
+          correlationId: expected.correlationId,
+          kind: 'read',
+          replyReceipt: {
+            replyTo: Number(msg.id),
+            from: verifiedWake.seatId,
+            threadId: replyThreadId,
+            correlationId: expected.correlationId,
+            ...(replyMessageId != null ? { messageId: replyMessageId } : {}),
+          },
+        };
+      }
+      const validated = validateCorrelatedScribeReceipt(rawCheck, expected);
+      if (!validated.ok) {
+        return { ok: false, retryable: validated.retryable, reason: validated.reason, detail: validated.detail };
+      }
+      const replyConfirmed = validated.replySent || (replyMessageId != null && Number.isSafeInteger(Number(replyMessageId)) && Number(replyMessageId) >= 1);
+      if (!replyConfirmed) {
+        return {
+          ok: false,
+          retryable: true,
+          reason: 'reply-not-confirmed',
+          detail: 'API provider adapter sent reply but Scribe reply correlation was not confirmed',
+        };
+      }
       return {
         ok: true,
         messageRead: true,
         replySent: true,
-        detail: { source: gen.source || provider, model, provenance },
+        receipt: validated.receipt,
+        detail: { source: gen.source || provider, model, provenance, replyMessageId, correlationId: validated.receipt.correlationId },
       };
     },
   };

@@ -52,6 +52,45 @@ export function createAutoNudgeEngine({
     return adapterList.find((a) => a.provider === provider && (typeof a.canWake !== 'function' || a.canWake(seatId))) || null;
   }
 
+  function registerAdapter(adapter) {
+    if (!adapter || typeof adapter.wake !== 'function' || !adapter.provider) {
+      throw new TypeError('adapter must have provider and wake()');
+    }
+    adapterList.push(adapter);
+    return adapterList.length;
+  }
+
+  /**
+   * Idempotently record relay ACK confirmation (whether immediate via `onAck`
+   * or deferred via `outboundClient.flushPendingAcks` on reconnect).
+   * Guarantees the ACK is removed from outbox and the `acked` audit stage is
+   * written AT MOST ONCE per envelopeId across process restarts.
+   */
+  async function confirmAck(ackOrEnvelopeId) {
+    const envelopeId = typeof ackOrEnvelopeId === 'string' ? ackOrEnvelopeId : ackOrEnvelopeId?.envelopeId;
+    if (!envelopeId) return { ok: false, duplicate: false };
+    if (await store.hasConfirmedAck(envelopeId)) {
+      await store.removeAck(envelopeId);
+      return { ok: true, duplicate: true };
+    }
+    const pendingList = await store.listPendingAcks();
+    const pending = pendingList.find((x) => x.envelopeId === envelopeId) || null;
+    const meta = typeof ackOrEnvelopeId === 'object' && ackOrEnvelopeId ? { ...pending, ...ackOrEnvelopeId } : (pending || { envelopeId });
+    const idempotencyKey = meta.idempotencyKey || (meta.seatId && meta.messageId ? idempotencyKeyFor({ tenantId, seatId: meta.seatId, messageId: meta.messageId }) : null);
+    await store.markAckConfirmed(envelopeId, idempotencyKey);
+    audit.append({
+      stage: 'acked',
+      correlationId: meta.correlationId || null,
+      envelopeId,
+      tenantId,
+      deviceId,
+      seatId: meta.seatId || null,
+      provider: meta.provider || null,
+      outcome: 'acked',
+    });
+    return { ok: true, duplicate: false };
+  }
+
   async function dispatchVerified({ envelope, claims, idempotencyKey, attemptNumber = 0 }) {
     const { correlationId, envelopeId, seatId, provider, messageId } = claims;
 
@@ -158,8 +197,13 @@ export function createAutoNudgeEngine({
       await store.releaseLease(seatId, ownerId);
     }
 
-    if (!result || !result.ok) {
-      const reason = result?.reason || 'adapter-failed';
+    if (!result || !result.ok || result.messageRead !== true) {
+      const reason = result?.ok && result?.messageRead !== true
+        ? 'read-not-confirmed'
+        : (result?.reason || 'adapter-failed');
+      const retryable = result?.ok && result?.messageRead !== true
+        ? true
+        : result?.retryable !== false;
       audit.append({
         stage: 'failed',
         correlationId,
@@ -172,7 +216,7 @@ export function createAutoNudgeEngine({
         reason,
         detail: result?.detail ?? null,
       });
-      if (result?.retryable !== false && attemptNumber + 1 < MAX_RETRY_ATTEMPTS) {
+      if (retryable && attemptNumber + 1 < MAX_RETRY_ATTEMPTS) {
         const delay = Math.min(RETRY_BASE_MS * (2 ** attemptNumber), RETRY_CAP_MS);
         await store.updatePendingRetry(envelopeId, {
           attempts: attemptNumber + 1,
@@ -182,23 +226,21 @@ export function createAutoNudgeEngine({
       } else {
         await store.removePending(envelopeId);
       }
-      return { ok: false, outcome: 'failed', reason, retryable: result?.retryable !== false, correlationId };
+      return { ok: false, outcome: 'failed', reason, retryable, correlationId };
     }
 
     // Only record message_read / reply_sent and ACK AFTER confirmed adapter read state!
-    if (result.messageRead === true) {
-      audit.append({
-        stage: 'message_read',
-        correlationId,
-        envelopeId,
-        tenantId,
-        deviceId,
-        seatId,
-        provider,
-        outcome: 'read',
-        detail: { messageId },
-      });
-    }
+    audit.append({
+      stage: 'message_read',
+      correlationId,
+      envelopeId,
+      tenantId,
+      deviceId,
+      seatId,
+      provider,
+      outcome: 'read',
+      detail: { messageId, receipt: result.receipt ?? null },
+    });
     if (result.replySent === true) {
       audit.append({
         stage: 'reply_sent',
@@ -215,27 +257,25 @@ export function createAutoNudgeEngine({
 
     await store.recordWakeRate(seatId, 1);
     await store.advanceCursor(seatId, messageId);
-    await store.markIdempotency(idempotencyKey, { state: 'acked', correlationId, messageId, envelopeId });
+    await store.markIdempotency(idempotencyKey, { state: 'acked', ackDelivered: false, correlationId, messageId, envelopeId });
     await store.removePending(envelopeId);
     lastWakeAt = new Date(now()).toISOString();
 
-    const ackPayload = { envelopeId, correlationId, seatId, messageId, status: result.replySent ? 'replied' : 'read' };
+    const ackPayload = {
+      envelopeId,
+      correlationId,
+      seatId,
+      provider,
+      messageId,
+      idempotencyKey,
+      status: result.replySent ? 'replied' : 'read',
+    };
     await store.enqueueAck(ackPayload);
     if (typeof onAck === 'function') {
       try {
         const ok = await onAck(ackPayload);
         if (ok !== false) {
-          await store.removeAck(envelopeId);
-          audit.append({
-            stage: 'acked',
-            correlationId,
-            envelopeId,
-            tenantId,
-            deviceId,
-            seatId,
-            provider,
-            outcome: 'acked',
-          });
+          await confirmAck(ackPayload);
         }
       } catch {
         // Stays in durable ackOutbox until reconnect flushes it.
@@ -448,6 +488,9 @@ export function createAutoNudgeEngine({
   return {
     handleWakeEnvelope,
     replayPending,
+    confirmAck,
+    registerAdapter,
+    listAdapters: () => [...adapterList],
     updatePolicy,
     setDeviceRevoked,
     healthStatus,

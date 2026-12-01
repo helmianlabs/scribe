@@ -24,6 +24,7 @@ function emptyState() {
     leases: {}, // seatId -> { ownerId, envelopeId, acquiredAt, expiresAt }
     pendingQueue: [], // [{ envelope, receivedAt, attempts, nextRetryAt, lastError }]
     ackOutbox: [], // [{ envelopeId, correlationId, seatId, messageId, status, at }]
+    confirmedAcks: {}, // envelopeId -> confirmedAtMs (prevents duplicate ACK & duplicate audit rows across restarts)
     rateWindows: {}, // seatId -> { lastAt, hourKey, hourCount, dayKey, dayCount }
     dailyBudget: { dayKey: '', spent: 0 },
   };
@@ -44,6 +45,10 @@ export function createDurableWakeStore({ path = null, now = Date.now, defaultLea
     for (const [k, exp] of Object.entries(state.usedEnvelopes)) if (exp <= t) delete state.usedEnvelopes[k];
     for (const [k, rec] of Object.entries(state.idempotency)) {
       if (t - Number(rec.at || 0) > DEFAULT_IDEMPOTENCY_TTL_MS) delete state.idempotency[k];
+    }
+    if (!state.confirmedAcks || typeof state.confirmedAcks !== 'object') state.confirmedAcks = {};
+    for (const [k, at] of Object.entries(state.confirmedAcks)) {
+      if (t - Number(at || 0) > DEFAULT_IDEMPOTENCY_TTL_MS) delete state.confirmedAcks[k];
     }
     for (const [seat, lease] of Object.entries(state.leases)) {
       if (Number(lease.expiresAt || 0) <= t) delete state.leases[seat];
@@ -199,11 +204,17 @@ export function createDurableWakeStore({ path = null, now = Date.now, defaultLea
 
     async enqueueAck(ack) {
       await load();
-      if (!state.ackOutbox.some((x) => x.envelopeId === ack.envelopeId)) {
+      prune();
+      if (state.confirmedAcks[ack.envelopeId]) return false;
+      const alreadyQueued = state.ackOutbox.some((x) => x.envelopeId === ack.envelopeId
+        || (ack.seatId && ack.messageId != null && x.seatId === ack.seatId && Number(x.messageId) === Number(ack.messageId)));
+      if (!alreadyQueued) {
         if (state.ackOutbox.length >= MAX_ACK_OUTBOX) state.ackOutbox.shift();
         state.ackOutbox.push({ ...ack, at: now() });
         await flush();
+        return true;
       }
+      return false;
     },
 
     async removeAck(envelopeId) {
@@ -211,6 +222,25 @@ export function createDurableWakeStore({ path = null, now = Date.now, defaultLea
       const before = state.ackOutbox.length;
       state.ackOutbox = state.ackOutbox.filter((x) => x.envelopeId !== envelopeId);
       if (state.ackOutbox.length !== before) await flush();
+    },
+
+    async hasConfirmedAck(envelopeId) {
+      await load();
+      prune();
+      return Boolean(state.confirmedAcks[envelopeId]);
+    },
+
+    async markAckConfirmed(envelopeId, idempotencyKey = null) {
+      await load();
+      prune();
+      const already = Boolean(state.confirmedAcks[envelopeId]);
+      state.confirmedAcks[envelopeId] = state.confirmedAcks[envelopeId] || now();
+      state.ackOutbox = state.ackOutbox.filter((x) => x.envelopeId !== envelopeId);
+      if (idempotencyKey && state.idempotency[idempotencyKey]) {
+        state.idempotency[idempotencyKey].ackDelivered = true;
+      }
+      await flush();
+      return { alreadyConfirmed: already };
     },
 
     async listPendingAcks() {
@@ -258,6 +288,7 @@ export function createDurableWakeStore({ path = null, now = Date.now, defaultLea
         activeLeases: Object.keys(state.leases).length,
         pendingQueueDepth: state.pendingQueue.length,
         pendingAckDepth: state.ackOutbox.length,
+        confirmedAcksCount: Object.keys(state.confirmedAcks || {}).length,
         replayCacheSize: Object.keys(state.usedNonces).length,
       };
     },
