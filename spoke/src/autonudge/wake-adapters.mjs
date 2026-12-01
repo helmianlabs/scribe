@@ -206,7 +206,7 @@ export function createDesktopWakeAdapter({
     canWake(seatId) {
       return Boolean(validated[seatId]);
     },
-    async wake(verifiedWake) {
+    async wake(verifiedWake, context = {}) {
       if (verifiedWake.capability !== WAKE_CAPABILITY) {
         return { ok: false, retryable: false, reason: 'capability-escalation-denied' };
       }
@@ -223,6 +223,15 @@ export function createDesktopWakeAdapter({
             return { ok: false, retryable: false, reason: 'forbidden-flag-blocked' };
           }
         }
+      }
+
+      if (typeof verifyReadState !== 'function') {
+        return {
+          ok: false,
+          retryable: false,
+          reason: 'verifier-missing',
+          detail: 'desktop seat requires a correlated Scribe receipt verifier',
+        };
       }
 
       const runResult = await new Promise((resolveRun) => {
@@ -258,17 +267,33 @@ export function createDesktopWakeAdapter({
         return { ok: false, retryable: true, reason: runResult.reason, detail: runResult.error };
       }
 
-      let messageRead = true;
-      let replySent = true;
-      if (typeof verifyReadState === 'function') {
-        const check = await verifyReadState({ seatId: verifiedWake.seatId, messageId: verifiedWake.messageId });
-        messageRead = check?.read === true;
-        replySent = check?.replied === true;
+      const check = await verifyReadState({
+        seatId: verifiedWake.seatId,
+        messageId: verifiedWake.messageId,
+        correlationId: context?.correlationId || null,
+      });
+      if (check?.correlationId != null && context?.correlationId && check.correlationId !== context.correlationId) {
+        return {
+          ok: false,
+          retryable: true,
+          reason: 'receipt-correlation-mismatch',
+          detail: `expected correlationId ${context.correlationId}, got ${check.correlationId}`,
+        };
       }
+      if (check?.messageId != null && Number(check.messageId) !== Number(verifiedWake.messageId)) {
+        return {
+          ok: false,
+          retryable: true,
+          reason: 'receipt-message-mismatch',
+          detail: `expected messageId ${verifiedWake.messageId}, got ${check.messageId}`,
+        };
+      }
+      const messageRead = check?.read === true;
+      const replySent = check?.replied === true;
       if (!messageRead) {
         return { ok: false, retryable: true, reason: 'read-not-confirmed', detail: 'desktop seat exited 0 but Scribe read state not confirmed' };
       }
-      return { ok: true, messageRead, replySent, detail: { exitCode: 0 } };
+      return { ok: true, messageRead, replySent, detail: { exitCode: 0, correlationId: check?.correlationId || context?.correlationId || null } };
     },
   };
 }
@@ -310,7 +335,7 @@ export function createOpenWebUiLocalAdapter({
     canWake(seatId) {
       return seats.includes(seatId);
     },
-    async wake(verifiedWake) {
+    async wake(verifiedWake, context = {}) {
       if (verifiedWake.capability !== WAKE_CAPABILITY) {
         return { ok: false, retryable: false, reason: 'capability-escalation-denied' };
       }
@@ -397,7 +422,7 @@ export function createApiProviderWakeAdapter({
     canWake(seatId) {
       return Boolean(seatModels[seatId]);
     },
-    async wake(verifiedWake) {
+    async wake(verifiedWake, context = {}) {
       if (verifiedWake.capability !== WAKE_CAPABILITY) {
         return { ok: false, retryable: false, reason: 'capability-escalation-denied' };
       }

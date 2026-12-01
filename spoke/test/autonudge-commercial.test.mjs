@@ -664,6 +664,11 @@ test('ACCEPTANCE (REQ 11): Browser + Desktop + OpenWebUI/Qwen + API Provider end
       templates: {
         codex: { executable: 'C:/Program Files/Codex/codex.exe', args: ['exec', '--model', 'gpt-5.6-luna', '{{WAKE_PROMPT}}'] },
       },
+      verifyReadState: async ({ seatId, messageId, correlationId }) => {
+        const wasRead = scribe.reads.some((r) => r.agentName === seatId && r.messageId === messageId);
+        const wasReplied = scribe.replies.some((m) => m.from === seatId && m.replyTo === messageId);
+        return { read: wasRead, replied: wasReplied, messageId, correlationId };
+      },
       spawnImpl: (exe, args, opts) => {
         spawnedCalls.push({ exe, args, opts });
         assert.equal(opts.shell, false);
@@ -851,4 +856,113 @@ test('CONTEXT ENGINEERING (#1987): tiny wake envelope, no preloaded history/tool
   assert.equal(m2.system, STABLE_MAIL_POLICY_PREFIX);
   assert.equal(m1.system, m2.system, 'system policy prefix must remain byte-identical across wakes');
   assert.ok(buildUntrustedMailPrompt({ seatId: 'openrouter-worker', message: { id: 2, from: 'matt', subject: 'B', body: 'Hello 2' } }).startsWith(STABLE_MAIL_POLICY_PREFIX));
+});
+
+test('REGRESSION (#2002): desktop exit 0 never implies read, fails closed without verifier/receipt match, suppresses duplicate ACKs, and daemon wires adapters + onAck', async () => {
+  const { createDaemonRuntime } = await import('../bin/autonudge-spoke.mjs');
+  const tmpDir = await mkdtemp(join(tmpdir(), 'autonudge-reg-2002-'));
+  try {
+    const relayKey = createRelaySigningKey();
+    await enrollDeviceIdentity({
+      tenantId: 'tenant-reg',
+      deviceId: 'dev-reg-1',
+      storePath: join(tmpDir, 'identity.json'),
+    });
+    const deviceIdentity = await loadDeviceIdentity({ storePath: join(tmpDir, 'identity.json') });
+
+    const okSpawn = () => {
+      const child = new EventEmitter();
+      child.stdout = new EventEmitter();
+      child.stderr = new EventEmitter();
+      setImmediate(() => child.emit('close', 0));
+      return child;
+    };
+
+    // 1. Missing verifier -> fail closed (verifier-missing)
+    const noVerifierAdapter = createDesktopWakeAdapter({
+      templates: { codex: { executable: 'C:/Program Files/Codex/codex.exe', args: ['exec', '{{WAKE_PROMPT}}'] } },
+      spawnImpl: okSpawn,
+    });
+    const rMissing = await noVerifierAdapter.wake({ seatId: 'codex', messageId: 10, capability: 'wake.read' }, { correlationId: 'corr-1' });
+    assert.equal(rMissing.ok, false);
+    assert.equal(rMissing.reason, 'verifier-missing');
+
+    // 2. Exit 0 but read: false -> read-not-confirmed
+    const unreadAdapter = createDesktopWakeAdapter({
+      templates: { codex: { executable: 'C:/Program Files/Codex/codex.exe', args: ['exec', '{{WAKE_PROMPT}}'] } },
+      spawnImpl: okSpawn,
+      verifyReadState: async () => ({ read: false, replied: false }),
+    });
+    const rUnread = await unreadAdapter.wake({ seatId: 'codex', messageId: 11, capability: 'wake.read' }, { correlationId: 'corr-2' });
+    assert.equal(rUnread.ok, false);
+    assert.equal(rUnread.reason, 'read-not-confirmed');
+
+    // 3. Mismatched correlationId -> receipt-correlation-mismatch
+    const mismatchCorrAdapter = createDesktopWakeAdapter({
+      templates: { codex: { executable: 'C:/Program Files/Codex/codex.exe', args: ['exec', '{{WAKE_PROMPT}}'] } },
+      spawnImpl: okSpawn,
+      verifyReadState: async () => ({ read: true, replied: true, correlationId: 'corr-OTHER' }),
+    });
+    const rMismatch = await mismatchCorrAdapter.wake({ seatId: 'codex', messageId: 12, capability: 'wake.read' }, { correlationId: 'corr-3' });
+    assert.equal(rMismatch.ok, false);
+    assert.equal(rMismatch.reason, 'receipt-correlation-mismatch');
+
+    // 4. Daemon runtime registers adapters & wires onAck -> client.sendAck + duplicate ACK suppressed
+    const ackCalls = [];
+    const store = createDurableWakeStore({ path: join(tmpDir, 'wake-state.json') });
+    const audit = createWakeAuditChain({ file: join(tmpDir, 'wake-audit.jsonl') });
+    const runtime = createDaemonRuntime({
+      cfg: {
+        relayUrl: 'https://relay.helmian.cloud',
+        relayPublicKeyX: relayKey.publicKeyX,
+        relayKeyId: relayKey.keyId,
+        policy: makeEnabledPolicy({
+          allowedTenants: ['tenant-reg'],
+          allowedSeats: ['codex'],
+          seats: { codex: { enabled: true, provider: 'desktop', cooldownMs: 0 } },
+        }),
+        desktopTemplates: {
+          codex: { executable: 'C:/Program Files/Codex/codex.exe', args: ['exec', '{{WAKE_PROMPT}}'] },
+        },
+      },
+      deviceIdentity,
+      store,
+      audit,
+      spawnImpl: okSpawn,
+      verifyReadState: async ({ messageId, correlationId }) => ({ read: true, replied: true, messageId, correlationId }),
+      fetchImpl: async (url, init) => {
+        if (String(url).endsWith('/wake/v1/ack')) {
+          ackCalls.push(JSON.parse(init.body));
+          return { ok: true, status: 200, async json() { return { ok: true }; } };
+        }
+        return { ok: true, status: 204, async json() { return {}; } };
+      },
+    });
+    assert.ok(runtime.adapters.length >= 2, 'daemon must register browser + desktop adapters');
+
+    const env = signWakeEnvelope(relayKey, buildWakeClaims({
+      envelopeId: 'env-daemon-2002',
+      correlationId: 'corr-daemon-2002',
+      tenantId: 'tenant-reg',
+      deviceId: 'dev-reg-1',
+      seatId: 'codex',
+      provider: 'desktop',
+      messageId: 2002,
+      iat: Math.floor(Date.now() / 1000),
+    }));
+
+    const first = await runtime.engine.handleWakeEnvelope(env);
+    assert.equal(first.ok, true);
+    assert.equal(first.outcome, 'reply_sent');
+    assert.equal(ackCalls.length, 1, 'daemon must transmit relay ACK on confirmed wake');
+    assert.equal(ackCalls[0].envelopeId, 'env-daemon-2002');
+
+    // Duplicate envelope must not re-wake or send a duplicate ACK
+    const dup = await runtime.engine.handleWakeEnvelope(env);
+    assert.equal(dup.ok, true);
+    assert.equal(dup.outcome, 'duplicate-suppressed');
+    assert.equal(ackCalls.length, 1, 'duplicate envelope must not send a duplicate ACK');
+  } finally {
+    await rm(tmpDir, { recursive: true, force: true });
+  }
 });
