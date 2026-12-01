@@ -4,7 +4,8 @@ import {
   disambiguateTerm,
   expandSemanticQuery,
   SemanticRulePackRegistry,
-} from '../../../src/librarian/semanticLexicon.js';
+  LEXICON_VERSION,
+} from '../../../src/librarian/index.js';
 
 test('Deterministic Semantic Librarian: disambiguates "load" by domain context (freight vs computing vs electrical)', () => {
   const freight = disambiguateTerm('load', 'Tanker trailer milk pickup dispatch BOL');
