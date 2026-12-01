@@ -6,7 +6,8 @@ import { createUsedDecisionStore } from '../src/hands/pc-spoke.mjs';
 import { mkdtemp, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { validateArgs, TOOLS } from '../hands-mcp/src/shared/protocol.mjs';
+import { validateArgs, TOOLS, buildGuardAction, guardActionHash } from '../hands-mcp/src/shared/protocol.mjs';
+import { mockGuard } from '../hands-mcp/test/helpers.mjs';
 
 const args = { provider: 'openrouter', model: 'openrouter/free', prompt: 'synthetic ping' };
 const config = { apiKey: 'synthetic-key', models: ['openrouter/free'], noPaidBilling: true, maxCalls: 1, expiresAt: 2000 };
@@ -59,4 +60,20 @@ test('quota survives restart and unwritable quota fails closed', async () => {
     assert.equal((await createModelProviders({ ...options, budgetStore: { claim: async () => { throw new Error('disk'); } } })(args)).ok, false);
     assert.equal(calls, 1);
   } finally { await rm(dir, { recursive: true, force: true }); }
+});
+test('signed approval binds prompt and executes only once', async () => {
+  const guard = mockGuard();
+  let calls = 0;
+  const executor = createExecutor({ roots: [], guardPublicKeyX: guard.x,
+    modelProviders: { openrouter: { ...config, expiresAt: Date.now() + 60000 } },
+    fetchImpl: async () => { calls++; return { ok: true, json: async () => ({ choices: [{ message: { content: 'approved pong' } }] }) }; } });
+  const validated = validateArgs('provider_generate', args);
+  const nonce = 'provider-proof-nonce-0001';
+  const iat = Math.floor(Date.now() / 1000);
+  const guardDecision = guard.forge({ decisionId: 'provider-proof', verdict: 'allow', actionHash: guardActionHash(buildGuardAction('provider_generate', validated)), deviceId: 'hands-mcp', nonce, iat, exp: iat + 60 });
+  const job = { tool: 'provider_generate', args: validated, nonce, guardDecision };
+  assert.equal((await executor.execute({ ...job, args: { ...validated, prompt: 'altered' } })).ok, false);
+  const result = await executor.execute(job);
+  assert.equal(result.output, 'approved pong'); assert.equal(result.execution.status, 'succeeded');
+  assert.equal((await executor.execute(job)).ok, false); assert.equal(calls, 1);
 });

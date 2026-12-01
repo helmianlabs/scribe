@@ -17,6 +17,13 @@ const UUID = '3f2504e0-4f89-41d3-9a0c-0305e82c3301';
 
 function probe(env) {
   const script = `
+    // Windows may populate USERPROFILE for a spawned process even when omitted
+    // from env. Remove implicit host values before testing the bare contract.
+    const supplied = ${JSON.stringify(env)};
+    for (const key of ['USERPROFILE', 'LOCALAPPDATA', 'HANDS_ACTION_GRANT_PC_ROOT', 'HANDS_PROTOCOL_PATH']) {
+      if (Object.hasOwn(supplied, key)) process.env[key] = supplied[key];
+      else delete process.env[key];
+    }
     const m = await import(${JSON.stringify('file://' + PROTOCOL)});
     const R = ${JSON.stringify(`${PROFILE}\\pc-seat`)};
     const claims = { grantType: 'action', actions: [{ tool: 'write_file', scope: 'jobs-prompt' }, { tool: 'edit_file', scope: 'spoke-protocol' }] };

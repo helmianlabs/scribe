@@ -109,7 +109,8 @@ test('read-only tools run on the PC through OAuth + routing without Guard; secre
   assert.match(list.text, /notes\.txt/);
   assert.doesNotMatch(list.text, /\.env/);
   assert.match((await callTool(app.base, token, 'read_file', { path: join(root, '.env') })).text, /secrets path/);
-  assert.match((await callTool(app.base, token, 'read_file', { path: '/etc/hostname' })).text, /Outside the workspace roots/);
+  const outside = await workspace();
+  assert.match((await callTool(app.base, token, 'read_file', { path: join(outside, 'notes.txt') })).text, /Outside the workspace roots/);
   const status = JSON.parse((await callTool(app.base, token, 'hands_status')).text);
   assert.equal(status.pc.online, true);
   assert.equal(status.guardLive, false);
@@ -550,7 +551,8 @@ test('search_files runs with hands.read and no Guard; secrets stay hidden and es
   // The .env file's contents are never searched and its name never surfaces.
   const secret = await callTool(app.base, token, 'search_files', { path: root, query: 'SECRET=1' });
   assert.doesNotMatch(secret.text, /\.env/);
-  assert.match((await callTool(app.base, token, 'search_files', { path: '/etc', query: 'x' })).text, /Outside the workspace roots/);
+  const outside = await workspace();
+  assert.match((await callTool(app.base, token, 'search_files', { path: outside, query: 'x' })).text, /Outside the workspace roots/);
   // A read-only token cannot reach the mutating newcomers.
   assert.match((await callTool(app.base, token, 'delete_file', { path: join(root, 'notes.txt') })).text, /not granted hands\.act/);
   spoke.stop();

@@ -75,7 +75,7 @@ async function pairAndRun(base, root, deviceId, extra = {}) {
   const configPath = join(await mkdtemp(join(tmpdir(), 'hands-cfg-')), 'hands-spoke.json');
   await pairSpoke({ url: base, passphrase: PASS, roots: [root], configPath, deviceId });
   const config = { ...(await readSpokeConfig(configPath)), usedDecisionsPath: join(dirname(configPath), 'used.json'), ...extra };
-  const spoke = startSpoke({ config, log: () => {} });
+  const spoke = startSpoke({ config, log: () => {}, capabilityProvider: async () => ['local-files'] });
   await sleep(200);
   return spoke;
 }
@@ -234,7 +234,7 @@ test('targeting: the tools/list catalog exposes the optional device argument on 
   const token = await connect(app.base, 'hands.read');
   const { tools } = await rpc(app.base, token, 'tools/list', {});
   const byName = new Map(tools.map((t) => [t.name, t]));
-  const spokeTools = ['list_files', 'read_file', 'search_files', 'ollama_generate', 'run_powershell', 'open_url',
+  const spokeTools = ['provider_generate', 'list_files', 'read_file', 'search_files', 'ollama_generate', 'run_powershell', 'open_url',
     'write_file', 'move_file', 'copy_file', 'delete_file', 'make_dir', 'edit_file'];
   for (const name of spokeTools) {
     const tool = byName.get(name);

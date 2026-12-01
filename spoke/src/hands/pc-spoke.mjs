@@ -737,7 +737,7 @@ async function detectCapabilities(fetchImpl, modelProviders = {}) {
 }
 
 /** Long-poll loop. Returns { stop }. */
-export function startSpoke({ config, fetchImpl = fetch, log = (...a) => console.log('[hands-spoke]', ...a), executor, scopeProvider = null, heartbeat = null } = {}) {
+export function startSpoke({ config, fetchImpl = fetch, log = (...a) => console.log('[hands-spoke]', ...a), executor, scopeProvider = null, heartbeat = null, capabilityProvider = null } = {}) {
   // A full-pc scope pick expands the configured roots to every drive root
   // that exists (expandRootsForScope); any other pick leaves them untouched.
   const roots = expandRootsForScope({
@@ -769,7 +769,7 @@ export function startSpoke({ config, fetchImpl = fetch, log = (...a) => console.
     let backoff = 1000;
     while (!stopped) {
       try {
-        if (!caps || Date.now() - capsAt > 300000) { caps = await detectCapabilities(fetchImpl, config.modelProviders); capsAt = Date.now(); }
+        if (!caps || Date.now() - capsAt > 300000) { caps = capabilityProvider ? await capabilityProvider() : await detectCapabilities(fetchImpl, config.modelProviders); capsAt = Date.now(); }
         const pollScope = await provideScope().catch(() => null);
         // stop() may have landed during the scope build: a stopped loop must
         // never post again (a late poll parks server-side and can steal a job
