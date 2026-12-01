@@ -173,3 +173,12 @@ Budget priority: save progress, read incremental mail, send short receipts to
 Matthew, avoid repeated scans. Tests passing permit publishing completed work
 per Troy; live deployment still requires proven account eligibility, correct
 target, relevant live checks and a rollback. Do not deploy a mock as production.
+
+## 2026-12-01 continuation checkpoint
+
+The provider adapter now returns one durable gateway identity in `source` and
+keeps upstream provider/request identifiers under `provenance`; this is the
+OpenRouter memory model requested by Matthew. The focused provider suite is
+green: 7/7 tests. The change is local until the commit and remote ref are
+recorded below. Next exact check: `git log -1 --oneline` and
+`git ls-remote origin refs/heads/codex/scribe-free-providers`.

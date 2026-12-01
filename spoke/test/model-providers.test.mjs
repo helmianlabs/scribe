@@ -17,10 +17,12 @@ test('zero-price routing, single reserved call, bounded completion', async () =>
     calls++; assert.equal(url, 'https://openrouter.ai/api/v1/chat/completions');
     assert.equal(req.redirect, 'error');
     assert.deepEqual(JSON.parse(req.body).provider, { max_price: { prompt: 0, completion: 0 }, allow_fallbacks: false });
-    return { ok: true, json: async () => ({ choices: [{ message: { content: 'pong synthetic-key' } }] }) };
+    return { ok: true, json: async () => ({ id: 'gen-synthetic-1', provider: 'synthetic-free-route', choices: [{ message: { content: 'pong synthetic-key' } }] }) };
   } });
   const results = await Promise.all([generate(args), generate(args)]);
-  assert.equal(calls, 1); assert.equal(results[0].output, 'pong [REDACTED]'); assert.equal(results[1].ok, false);
+  assert.equal(calls, 1); assert.equal(results[0].output, 'pong [REDACTED]'); assert.equal(results[0].source, 'openrouter');
+  assert.deepEqual(results[0].provenance, { gateway: 'openrouter', upstreamProvider: 'synthetic-free-route', requestId: 'gen-synthetic-1', observedAt: '1970-01-01T00:00:01.000Z' });
+  assert.equal(results[1].ok, false);
 });
 test('paid models, expired connections, missing config and malformed input never call network', async () => {
   const generate = createModelProviders({ now: () => 1000, connections: { openrouter: { ...config, models: ['paid-model'] }, nvidia: { ...config, expiresAt: 999 } }, fetchImpl: () => { throw new Error('must not call'); } });

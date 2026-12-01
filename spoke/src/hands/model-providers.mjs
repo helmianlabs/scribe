@@ -37,7 +37,22 @@ export function createModelProviders({ connections = {}, fetchImpl = fetch, now 
       const data = await response.json();
       const output = data?.choices?.[0]?.message?.content;
       if (typeof output !== 'string') return { ok: false, error: 'Provider returned no text completion.' };
-      return { ok: true, provider, model, output: output.split(c.apiKey).join('[REDACTED]').slice(0, 65536) };
+      // Scribe stores one durable source identity per gateway.  The gateway's
+      // response metadata remains attached as provenance instead of creating
+      // a separate memory seat for every underlying model/provider.
+      return {
+        ok: true,
+        source: provider,
+        provider,
+        model,
+        provenance: {
+          gateway: provider,
+          upstreamProvider: typeof data?.provider === 'string' ? data.provider : undefined,
+          requestId: typeof data?.id === 'string' ? data.id : undefined,
+          observedAt: new Date(now()).toISOString(),
+        },
+        output: output.split(c.apiKey).join('[REDACTED]').slice(0, 65536),
+      };
     } catch { return { ok: false, error: 'Provider request failed or timed out.' }; }
   };
 }
