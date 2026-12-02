@@ -9,6 +9,7 @@
 // - Legacy `C:\Users\troyh\.scribe\mail-watcher.mjs` is DEV compatibility only and NEVER used here.
 
 import { randomBytes } from 'node:crypto';
+import { appendFileSync, readFileSync, writeFileSync } from 'node:fs';
 import { readFile } from 'node:fs/promises';
 import { homedir } from 'node:os';
 import { join } from 'node:path';
@@ -51,6 +52,54 @@ function flag(name) {
  * and local/API mail read+reply (`read_message` / `send_message`).
  * Credentials are supplied dynamically (never hardcoded).
  */
+export function parseMcpToolJson(raw) {
+  let txt = String(raw || '').trim();
+  if (!txt) return {};
+  txt = txt.replace(/^===== SCRIBE MAILBOX =====[\s\S]*?===== \/SCRIBE MAILBOX =====\s*/i, '').trim();
+  if (!txt) return {};
+  if (txt.startsWith('{') || txt.startsWith('[')) {
+    return JSON.parse(txt);
+  }
+  const brace = txt.indexOf('{');
+  if (brace >= 0) return JSON.parse(txt.slice(brace));
+  throw new SyntaxError('No JSON object in MCP tool text');
+}
+
+export function createFileTokenProvider({ tokenFile, tokenUrl = null, fetchImpl = fetch } = {}) {
+  let cachedToken = null;
+  function readDoc() {
+    return JSON.parse(readFileSync(tokenFile, 'utf8'));
+  }
+  async function getToken() {
+    if (cachedToken) return cachedToken;
+    const doc = readDoc();
+    cachedToken = doc.access_token || doc.token || null;
+    return cachedToken;
+  }
+  async function refresh() {
+    const doc = readDoc();
+    if (!doc.refresh_token || !doc.client_id) return null;
+    const endpoint = tokenUrl || 'https://scribe.dairyforge.com/token';
+    const res = await fetchImpl(endpoint, {
+      method: 'POST',
+      headers: { 'content-type': 'application/x-www-form-urlencoded' },
+      body: new URLSearchParams({
+        grant_type: 'refresh_token',
+        client_id: doc.client_id,
+        refresh_token: doc.refresh_token,
+      }),
+    });
+    if (!res.ok) return null;
+    const data = await res.json();
+    if (!data?.access_token) return null;
+    const merged = { ...doc, ...data };
+    writeFileSync(tokenFile, JSON.stringify(merged, null, 2), 'utf8');
+    cachedToken = data.access_token;
+    return cachedToken;
+  }
+  return Object.assign(getToken, { refresh });
+}
+
 export function createScribeMcpClient({
   url,
   tokenProvider = null,
@@ -60,27 +109,38 @@ export function createScribeMcpClient({
   if (!url) throw new TypeError('Scribe MCP url is required');
   let rpcId = 0;
 
+  async function doFetch(token, name, args, signal) {
+    return fetchImpl(url, {
+      method: 'POST',
+      redirect: 'error',
+      headers: {
+        'content-type': 'application/json',
+        accept: 'application/json, text/event-stream',
+        ...(token ? { authorization: `Bearer ${token}` } : {}),
+      },
+      body: JSON.stringify({
+        jsonrpc: '2.0',
+        id: ++rpcId,
+        method: 'tools/call',
+        params: { name, arguments: args },
+      }),
+      signal,
+    });
+  }
+
   async function callTool(name, args) {
-    const token = typeof tokenProvider === 'function' ? await tokenProvider() : null;
+    let token = typeof tokenProvider === 'function' ? await tokenProvider() : null;
     const ctrl = new AbortController();
     const timer = setTimeout(() => ctrl.abort(), timeoutMs);
     try {
-      const res = await fetchImpl(url, {
-        method: 'POST',
-        redirect: 'error',
-        headers: {
-          'content-type': 'application/json',
-          accept: 'application/json, text/event-stream',
-          ...(token ? { authorization: `Bearer ${token}` } : {}),
-        },
-        body: JSON.stringify({
-          jsonrpc: '2.0',
-          id: ++rpcId,
-          method: 'tools/call',
-          params: { name, arguments: args },
-        }),
-        signal: ctrl.signal,
-      });
+      let res = await doFetch(token, name, args, ctrl.signal);
+      if (res.status === 401 && typeof tokenProvider?.refresh === 'function') {
+        const refreshed = await tokenProvider.refresh();
+        if (refreshed) {
+          token = refreshed;
+          res = await doFetch(token, name, args, ctrl.signal);
+        }
+      }
       if (!res.ok) throw new Error(`Scribe MCP HTTP ${res.status}`);
       const text = await res.text();
       const json = text.trim().startsWith('{')
@@ -90,7 +150,7 @@ export function createScribeMcpClient({
         throw new Error(`Scribe MCP tool error (${name})`);
       }
       const joined = (json.result.content || []).map((c) => c.text || '').join('\n').trim();
-      return joined ? JSON.parse(joined) : {};
+      return joined ? parseMcpToolJson(joined) : {};
     } finally {
       clearTimeout(timer);
     }
@@ -301,7 +361,14 @@ export function createDaemonRuntime({
   const effectiveScribeClient = scribeClient || (cfg?.scribe?.url
     ? createScribeMcpClient({
       url: cfg.scribe.url,
-      tokenProvider: cfg.scribe.tokenProvider || (async () => (cfg.scribe.tokenEnv ? process.env[cfg.scribe.tokenEnv] : null)),
+      tokenProvider: cfg.scribe.tokenProvider
+        || (cfg.scribe.tokenFile
+          ? createFileTokenProvider({
+            tokenFile: cfg.scribe.tokenFile,
+            tokenUrl: cfg.scribe.tokenUrl || `${new URL(cfg.scribe.url).origin}/token`,
+            fetchImpl,
+          })
+          : (async () => (cfg.scribe.tokenEnv ? process.env[cfg.scribe.tokenEnv] : null))),
       fetchImpl,
       timeoutMs: cfg.scribe.timeoutMs || 10_000,
     })
@@ -348,6 +415,9 @@ export function createDaemonRuntime({
     fetchImpl,
     webSocketFactory,
     allowInsecureLocalTest,
+    onStatus: (st) => {
+      if (typeof cfg.onStatus === 'function') cfg.onStatus(st);
+    },
     getCursors: () => store.getAllCursors(),
     getPendingAcks: () => store.listPendingAcks(),
     onAckConfirmed: async (envelopeId, ack) => {
@@ -426,6 +496,12 @@ if (isMain) {
 
   if (cmd === 'run') {
     const cfg = JSON.parse(await readFile(configPath, 'utf8'));
+    const logFile = join(stateDir, 'spoke-daemon.log');
+    const logLine = (event, detail = {}) => {
+      const line = `${new Date().toISOString()} [autonudge-spoke] ${event} ${JSON.stringify(detail)}\n`;
+      try { appendFileSync(logFile, line, 'utf8'); } catch {}
+      try { process.stderr.write(line); } catch {}
+    };
     const deviceIdentity = await loadDeviceIdentity({ storePath: identityPath });
     const winId = getCurrentWindowsIdentity();
     const ipcPath = buildLocalIpcPath({ sessionId: winId.sessionId, ownerId: winId.sid || winId.username });
@@ -438,14 +514,17 @@ if (isMain) {
       ipcPath,
       expectedOwnerSid: winId.sid,
       expectedSessionId: winId.sessionId,
-      onReject: (info) => audit.append({
-        stage: 'ipc_rejected',
-        tenantId: deviceIdentity.tenantId,
-        deviceId: deviceIdentity.deviceId,
-        outcome: 'rejected',
-        reason: info.reason,
-        detail: info,
-      }),
+      onReject: (info) => {
+        logLine('ipc_rejected', info);
+        audit.append({
+          stage: 'ipc_rejected',
+          tenantId: deviceIdentity.tenantId,
+          deviceId: deviceIdentity.deviceId,
+          outcome: 'rejected',
+          reason: info.reason,
+          detail: info,
+        });
+      },
       onMessage: async (msg) => {
         if (!runtime) return { ok: false, error: 'daemon starting' };
         return runtime.handleIpcMessage(msg);
@@ -458,7 +537,9 @@ if (isMain) {
       ipcPath: ipcStarted.ipcPath,
       sessionSecret: ipcStarted.sessionSecret,
     });
+    logLine('ipc_ready', { ipcPath: ipcStarted.ipcPath, sessionFile });
 
+    cfg.onStatus = (st) => logLine('relay_status', st);
     runtime = createDaemonRuntime({
       cfg,
       deviceIdentity,
@@ -468,6 +549,7 @@ if (isMain) {
       replayIntervalMs: Number(cfg.replayIntervalMs) || 30_000,
     });
     await runtime.start();
+    logLine('started', { tenantId: deviceIdentity.tenantId, deviceId: deviceIdentity.deviceId, relayUrl: cfg.relayUrl, preferEvents: cfg.preferEvents !== false });
 
     const shutdown = async () => {
       await runtime.stop();

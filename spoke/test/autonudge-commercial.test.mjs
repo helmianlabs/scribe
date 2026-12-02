@@ -53,6 +53,7 @@ import {
   createOutboundWakeClient,
 } from '../src/autonudge/outbound-client.mjs';
 import {
+  MINIMAL_DOOR_KNOCK_TEXT,
   STABLE_MAIL_POLICY_PREFIX,
   STABLE_WAKE_POLICY_PREFIX,
   buildSafeWakePrompt,
@@ -802,10 +803,14 @@ test('ACCEPTANCE (REQ 11): Browser + Desktop + OpenWebUI/Qwen + API Provider end
     assert.equal(await store.getCursor('qwen'), 703);
     assert.equal(await store.getCursor('openrouter-worker'), 704);
 
-    // Verify desktop adapter NEVER interpolated body/subject and NEVER used --dangerously-skip-permissions
+    // Verify desktop & browser adapters use ONLY the minimal door-knock ("You have mail in Scribe."),
+    // NEVER interpolated body/subject, and NEVER used --dangerously-skip-permissions
     assert.equal(spawnedCalls.length, 1);
+    assert.ok(spawnedCalls[0].args.includes('You have mail in Scribe.'));
     assert.ok(!spawnedCalls[0].args.join(' ').includes('Status for codex seat'));
     assert.ok(!spawnedCalls[0].args.join(' ').includes('--dangerously-skip-permissions'));
+    assert.equal(browserWakeReceipts.length, 1);
+    assert.equal(browserWakeReceipts[0].knockText, 'You have mail in Scribe.');
 
     // Verify API provider preserved gateway source + provenance
     const orReply = scribe.replies.find((r) => r.from === 'openrouter-worker');
@@ -881,11 +886,13 @@ test('CONTEXT ENGINEERING (#1987): tiny wake envelope, no preloaded history/tool
   assert.equal(vBig.ok, false);
   assert.equal(vBig.code, 'envelope-too-large');
 
-  // Stable auth/policy prefix is byte-identical across different seats/messages (preserves prompt caching)
+  // Minimal door-knock text is byte-identical across different seats/messages (no sender/summary/IDs)
   const wake1 = buildSafeWakePrompt({ seatId: 'codex', messageId: 101 });
   const wake2 = buildSafeWakePrompt({ seatId: 'antigravity', messageId: 999 });
-  assert.ok(wake1.startsWith(STABLE_WAKE_POLICY_PREFIX));
-  assert.ok(wake2.startsWith(STABLE_WAKE_POLICY_PREFIX));
+  assert.equal(wake1, MINIMAL_DOOR_KNOCK_TEXT);
+  assert.equal(wake2, MINIMAL_DOOR_KNOCK_TEXT);
+  assert.equal(wake1, wake2);
+  assert.ok(!wake1.includes('101') && !wake1.includes('codex'));
   assert.ok(!STABLE_WAKE_POLICY_PREFIX.includes('101') && !STABLE_WAKE_POLICY_PREFIX.includes('codex'));
 
   const m1 = buildUntrustedMailMessages({ seatId: 'qwen', message: { id: 1, from: 'troy', subject: 'A', body: 'Hello 1' } });

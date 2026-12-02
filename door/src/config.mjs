@@ -81,6 +81,9 @@ export function loadConfig(env = process.env) {
     port: parseInt(env.PORT || '8098', 10),
     mcpPath: '/mcp',
     stateDir: (env.STATE_DIR || '/data').replace(/\/+$/, ''),
+    buildSha: env.DOOR_BUILD_SHA && String(env.DOOR_BUILD_SHA).trim() ? String(env.DOOR_BUILD_SHA).trim() : null,
+    wakeRelayEnabled: Boolean(backends.memory) && !/^(0|false|no|off)$/i.test(String(env.WAKE_RELAY_ENABLED ?? '1').trim()),
+    wakeRelayDir: (env.WAKE_RELAY_DIR || `${(env.STATE_DIR || '/data').replace(/\/+$/, '')}/wake-relay`).replace(/\/+$/, ''),
     backends: Object.freeze(backends),
     // Executive Guard approver access for the Scribe approvals page
     // (src/approvals.mjs). Optional: without GUARD_APPROVER_TOKEN the

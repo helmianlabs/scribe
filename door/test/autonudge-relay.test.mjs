@@ -7,12 +7,13 @@
 
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { mkdtempSync, rmSync } from 'node:fs';
+import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { loadConfig } from '../src/config.mjs';
 import { createOAuth } from '../src/oauth.mjs';
-import { createApp } from '../src/server.mjs';
+import { createApp, extractCommittedCourierMessage } from '../src/server.mjs';
+import { bootstrapWakeRelay } from '../src/wake-bootstrap.mjs';
 import { TOOL_POLICY } from '../src/catalog.mjs';
 import { createWakeRelay, createRelaySigningKey } from '../../spoke/hands-mcp/src/wake-relay.mjs';
 import { createDeviceRegistry, enrollDeviceIdentity, loadDeviceIdentity } from '../../spoke/src/autonudge/device-identity.mjs';
@@ -329,6 +330,66 @@ test('relay integration: SSE event subscription, strict recipient isolation, ded
     ctrlB.abort();
     wakeRelay.closeAllSubscribers();
     server.close();
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('bootstrapWakeRelay persists signing key, reloads devices/targets, strips SCRIBE MAILBOX banner, and exposes /health commit', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'door-boot-'));
+  try {
+    // Banner stripping regression test
+    const withBanner = extractCommittedCourierMessage({
+      content: [{
+        type: 'text',
+        text: '===== SCRIBE MAILBOX =====\nMail waiting for antigravity: 1 unread letter.\n===== /SCRIBE MAILBOX =====\n\n{"sent":true,"message":{"id":2099,"thread_id":2099,"from":"antigravity","to":"chatgpt"}}',
+      }],
+    });
+    assert.deepEqual(withBanner, { messageId: 2099, threadId: 2099, to: 'chatgpt', from: 'antigravity' });
+
+    const config = loadConfig({ ...BASE_ENV, STATE_DIR: dir, DOOR_BUILD_SHA: 'testsha123' });
+    const boot1 = bootstrapWakeRelay({ config });
+    const boot2 = bootstrapWakeRelay({ config });
+    assert.equal(boot1.wakeRelay.signingKey.keyId, boot2.wakeRelay.signingKey.keyId, 'signing key must persist across restarts');
+
+    writeFileSync(boot1.targetsFile, JSON.stringify([
+      { tenantId: 'troy', deviceId: 'pc-troy', seatId: 'chatgpt', provider: 'browser' },
+    ]), 'utf8');
+    assert.equal(boot1.resolveWakeTargets().length, 1);
+
+    const oauth = createOAuth({
+      resourceId: `${config.publicUrl}${config.mcpPath}`,
+      stateFile: join(dir, 'oauth-state.json'),
+      scopes: config.scopes,
+      defaultScopes: config.defaultScopes,
+      flavour: config.flavour,
+    });
+    const backends = { ready: () => true, catalog: async () => MEMORY_CATALOG, callTool: async () => ({ content: [] }) };
+    const app = createApp({
+      config,
+      oauth,
+      backends,
+      wakeRelay: boot1.wakeRelay,
+      resolveWakeTargets: boot1.resolveWakeTargets,
+    });
+    const server = await new Promise((r) => { const s = app.listen(0, '127.0.0.1', () => r(s)); });
+    try {
+      const base = `http://127.0.0.1:${server.address().port}`;
+      const hRes = await fetch(`${base}/health`);
+      assert.equal(hRes.status, 200);
+      const hJson = await hRes.json();
+      assert.equal(hJson.commit, 'testsha123');
+      assert.equal(hJson.wake_relay, true);
+      assert.equal(hJson.wake_key_id, boot1.wakeRelay.signingKey.keyId);
+      const kRes = await fetch(`${base}/wake/v1/keys`);
+      assert.equal(kRes.status, 200);
+      const kJson = await kRes.json();
+      assert.equal(kJson.keyId, boot1.wakeRelay.signingKey.keyId);
+    } finally {
+      boot1.wakeRelay.closeAllSubscribers();
+      boot2.wakeRelay.closeAllSubscribers();
+      server.close();
+    }
+  } finally {
     rmSync(dir, { recursive: true, force: true });
   }
 });

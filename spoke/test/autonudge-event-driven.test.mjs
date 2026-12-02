@@ -26,7 +26,7 @@ import {
   resolveNativeHostIpcConfig,
   runNativeHost,
 } from '../bin/autonudge-native-host.mjs';
-import { createIpcBrowserWakeBridge } from '../bin/autonudge-spoke.mjs';
+import { createIpcBrowserWakeBridge, parseMcpToolJson } from '../bin/autonudge-spoke.mjs';
 import {
   createDeviceRegistry,
   defaultOsSecretProtector,
@@ -326,4 +326,11 @@ test('Outbound client falls back cleanly to long-poll when legacy relay returns 
     client.stop();
     await rm(dir, { recursive: true, force: true });
   }
+});
+
+test('parseMcpToolJson strips leading SCRIBE MAILBOX alert banners cleanly', () => {
+  const parsed = parseMcpToolJson(
+    '===== SCRIBE MAILBOX =====\nMail waiting for antigravity: 2 unread.\n===== /SCRIBE MAILBOX =====\n\n{"receipts":[{"agent":"chatgpt","kind":"read"}]}',
+  );
+  assert.deepEqual(parsed, { receipts: [{ agent: 'chatgpt', kind: 'read' }] });
 });

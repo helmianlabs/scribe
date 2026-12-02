@@ -16,6 +16,7 @@ import {
 import { renderConsentPage } from './consent.mjs';
 
 const nowS = () => Math.floor(Date.now() / 1000);
+const REFRESH_REUSE_GRACE_SECONDS = 180;
 const token = (bytes = 32) => randomBytes(bytes).toString('base64url');
 // Access and refresh tokens are stored (in memory and in the state file) only as SHA-256 hashes, so a leaked or
 // backed-up state file cannot be replayed as a bearer token. Tokens are 256-bit random, so an unsalted hash is sound.
@@ -136,11 +137,21 @@ export function createOAuth({ resourceId, stateFile, scopes: scopesAllowed = SCO
       return issueTokens(client.client_id, rec.scopes, resource?.toString() ?? rec.resource ?? resourceId);
     },
     async exchangeRefreshToken(client, refreshToken, scopes, resource) {
-      const rec = refreshTokens.get(hashToken(refreshToken));
+      const key = hashToken(refreshToken);
+      const rec = refreshTokens.get(key);
       if (!rec) throw new Error('Invalid refresh token');
-      refreshTokens.delete(hashToken(refreshToken));
-      if (rec.expiresAt < nowS()) { save(); throw new Error('Refresh token expired'); }
+      if (rec.expiresAt < nowS()) { refreshTokens.delete(key); save(); throw new Error('Refresh token expired'); }
       if (rec.clientId !== client.client_id) throw new Error('Refresh token was issued to a different client');
+      // Rotation with a reuse grace window: multi-instance clients (e.g.
+      // Gemini's connector fleet) share a single registration and may rotate
+      // concurrently. Keep a rotated token exchangeable for a short grace
+      // window, then reject any further reuse.
+      if (rec.rotatedAt) {
+        if (nowS() > rec.graceExpiresAt) { refreshTokens.delete(key); save(); throw new Error('Invalid refresh token'); }
+      } else {
+        rec.rotatedAt = nowS();
+        rec.graceExpiresAt = nowS() + REFRESH_REUSE_GRACE_SECONDS;
+      }
       // A refresh can narrow scopes, never widen them.
       const granted = scopes && scopes.length ? scopes.filter((s) => rec.scopes.includes(s)) : rec.scopes;
       return issueTokens(client.client_id, granted.length ? granted : rec.scopes, resource?.toString() ?? rec.resource ?? resourceId);
