@@ -4,25 +4,56 @@ export class FirecrawlAdapter {
     this.baseUrl = baseUrl.replace(/\/$/, "");
   }
 
-  async scrape(url, { formats = ["markdown"] } = {}) {
-    if (!this.apiKey) throw new Error("FIRECRAWL_API_KEY is required");
-    const response = await fetch(`${this.baseUrl}/v1/scrape`, {
+  headers() {
+    return {
+      ...(this.apiKey ? { "Authorization": `Bearer ${this.apiKey}` } : {}),
+      "Content-Type": "application/json"
+    };
+  }
+
+  async request(path, body) {
+    const response = await fetch(`${this.baseUrl}${path}`, {
       method: "POST",
-      headers: { "Authorization": `Bearer ${this.apiKey}`, "Content-Type": "application/json" },
-      body: JSON.stringify({ url, formats })
+      headers: this.headers(),
+      body: JSON.stringify(body)
     });
-    if (!response.ok) throw new Error(`Firecrawl scrape failed: ${response.status}`);
+    if (!response.ok) {
+      const detail = await response.text().catch(() => "");
+      throw new Error(`Firecrawl ${path} failed: ${response.status}${detail ? ` — ${detail.slice(0, 300)}` : ""}`);
+    }
     return response.json();
   }
 
-  async search(query, { limit = 5 } = {}) {
-    if (!this.apiKey) throw new Error("FIRECRAWL_API_KEY is required");
-    const response = await fetch(`${this.baseUrl}/v1/search`, {
-      method: "POST",
-      headers: { "Authorization": `Bearer ${this.apiKey}`, "Content-Type": "application/json" },
-      body: JSON.stringify({ query, limit })
+  async scrape(url, { formats = ["markdown"], ...options } = {}) {
+    return this.request("/v2/scrape", { url, formats, ...options });
+  }
+
+  async search(query, {
+    limit = 5,
+    sources = ["web"],
+    categories,
+    location,
+    includeDomains,
+    excludeDomains,
+    scrapeOptions = { formats: ["markdown"] }
+  } = {}) {
+    return this.request("/v2/search", {
+      query,
+      limit,
+      sources,
+      ...(categories ? { categories } : {}),
+      ...(location ? { location } : {}),
+      ...(includeDomains ? { includeDomains } : {}),
+      ...(excludeDomains ? { excludeDomains } : {}),
+      scrapeOptions
     });
-    if (!response.ok) throw new Error(`Firecrawl search failed: ${response.status}`);
-    return response.json();
+  }
+
+  async searchGovernment(query, options = {}) {
+    return this.search(query, { ...options, categories: ["gov"] });
+  }
+
+  async discoverDataTools(query, { limit = 5, ...options } = {}) {
+    return this.search(query, { ...options, limit, sources: ["alexandria"] });
   }
 }
