@@ -18,7 +18,14 @@ import { enrollDeviceIdentity, loadDeviceIdentity, rotateDeviceIdentity } from '
 import { createDurableWakeStore } from '../src/autonudge/durable-store.mjs';
 import { createAutoNudgeEngine } from '../src/autonudge/engine.mjs';
 import { defaultEnterprisePolicy } from '../src/autonudge/guard-policy.mjs';
-import { buildLocalIpcPath, createLocalIpcServer, getCurrentWindowsIdentity } from '../src/autonudge/local-ipc.mjs';
+import {
+  buildLocalIpcPath,
+  createLocalIpcServer,
+  defaultIpcSessionFile,
+  getCurrentWindowsIdentity,
+  removeIpcSessionFile,
+  writeIpcSessionFile,
+} from '../src/autonudge/local-ipc.mjs';
 import { createOutboundWakeClient } from '../src/autonudge/outbound-client.mjs';
 import {
   createApiProviderWakeAdapter,
@@ -152,6 +159,7 @@ export function createIpcBrowserWakeBridge({ ipcServer, timeoutMs = 15_000 } = {
 
   function handleIpcReceipt(msg) {
     if (!msg || msg.type !== 'helmian:spoke-wake-receipt') return false;
+    if (msg.wakeRequestId && settle(msg.wakeRequestId, msg)) return true;
     if (msg.id && settle(msg.id, msg)) return true;
     if (msg.envelopeId && settle(msg.envelopeId, msg)) return true;
     return false;
@@ -335,6 +343,7 @@ export function createDaemonRuntime({
   client = createOutboundWakeClient({
     relayUrl: cfg.relayUrl,
     wsUrl: cfg.wsUrl || null,
+    preferEvents: cfg.preferEvents !== false,
     deviceIdentity,
     fetchImpl,
     webSocketFactory,
@@ -442,7 +451,13 @@ if (isMain) {
         return runtime.handleIpcMessage(msg);
       },
     });
-    await ipcServer.start();
+    const ipcStarted = await ipcServer.start();
+    const sessionFile = defaultIpcSessionFile(stateDir);
+    await writeIpcSessionFile({
+      sessionFile,
+      ipcPath: ipcStarted.ipcPath,
+      sessionSecret: ipcStarted.sessionSecret,
+    });
 
     runtime = createDaemonRuntime({
       cfg,
@@ -457,6 +472,7 @@ if (isMain) {
     const shutdown = async () => {
       await runtime.stop();
       await ipcServer.stop();
+      await removeIpcSessionFile(sessionFile);
       process.exit(0);
     };
     process.on('SIGINT', shutdown);

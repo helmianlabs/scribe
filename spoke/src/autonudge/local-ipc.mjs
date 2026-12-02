@@ -9,9 +9,11 @@
 import { createHash, randomBytes, timingSafeEqual } from 'node:crypto';
 import net from 'node:net';
 import { chmodSync, existsSync, mkdirSync, unlinkSync } from 'node:fs';
+import { lstat, mkdir, readFile, rename, unlink, writeFile } from 'node:fs/promises';
 import { homedir, platform, userInfo } from 'node:os';
 import { dirname, join } from 'node:path';
 import { spawnSync } from 'node:child_process';
+import { defaultOsSecretProtector } from './device-identity.mjs';
 
 const MAX_FRAME_BYTES = 64 * 1024;
 
@@ -394,6 +396,7 @@ export function connectLocalIpc({
     let settled = false;
     const pending = new Map();
     const listeners = [];
+    const closeListeners = [];
 
     const timer = setTimeout(() => {
       if (!settled) {
@@ -430,6 +433,7 @@ export function connectLocalIpc({
                 });
               },
               onPush(fn) { listeners.push(fn); },
+              onClose(fn) { closeListeners.push(fn); },
               close() { socket.destroy(); },
             });
           } else {
@@ -461,6 +465,109 @@ export function connectLocalIpc({
         pending.delete(id);
         fn({ ok: false, error: 'IPC connection closed' });
       }
+      for (const fn of closeListeners) {
+        try { fn(); } catch {}
+      }
     });
   });
+}
+
+export function defaultIpcStateDir() {
+  const base = process.env.LOCALAPPDATA || join(homedir(), '.helmian');
+  return join(base, 'Helmian', 'autonudge-spoke');
+}
+
+export function defaultIpcSessionFile(stateDir = defaultIpcStateDir()) {
+  return join(stateDir, 'ipc-session.json');
+}
+
+/**
+ * Persist the active Spoke Named Pipe / UDS path and OS-protected session secret
+ * (Windows DPAPI CurrentUser + owner-only DACL; 0o600 on POSIX) so Chrome's
+ * Native Messaging host can auto-discover the running Spoke without env vars.
+ */
+export async function writeIpcSessionFile({
+  sessionFile = defaultIpcSessionFile(),
+  ipcPath,
+  sessionSecret,
+  pid = process.pid,
+  protector = defaultOsSecretProtector(),
+} = {}) {
+  assertLocalIpcPathOnly(ipcPath);
+  if (!sessionSecret || typeof sessionSecret !== 'string' || sessionSecret.length < 16) {
+    throw new TypeError('sessionSecret must be a string of at least 16 characters');
+  }
+  const dir = dirname(sessionFile);
+  await mkdir(dir, { recursive: true, mode: 0o700 });
+  if (typeof protector.restrictPath === 'function') {
+    protector.restrictPath(dir);
+  }
+  try {
+    const existing = await lstat(sessionFile);
+    if (existing.isSymbolicLink()) {
+      throw new Error('refusing to write IPC session handoff file through a symlink');
+    }
+  } catch (err) {
+    if (err && err.code !== 'ENOENT') throw err;
+  }
+  const secretBuf = Buffer.from(sessionSecret, 'utf8');
+  let protectedBytes;
+  try {
+    protectedBytes = protector.protect(secretBuf);
+  } finally {
+    secretBuf.fill(0);
+  }
+  const record = {
+    version: 1,
+    scheme: protector.scheme || 'os-protected',
+    ipcPath,
+    pid: Number(pid) || process.pid,
+    protectedSecretB64: Buffer.from(protectedBytes).toString('base64'),
+    updatedAt: new Date().toISOString(),
+  };
+  const tmp = `${sessionFile}.${process.pid}.tmp`;
+  await writeFile(tmp, JSON.stringify(record, null, 2), { mode: 0o600 });
+  if (typeof protector.restrictPath === 'function') {
+    protector.restrictPath(tmp);
+  }
+  await rename(tmp, sessionFile);
+  if (typeof protector.restrictPath === 'function') {
+    protector.restrictPath(sessionFile);
+  }
+  return { sessionFile, ipcPath, scheme: record.scheme };
+}
+
+export async function readIpcSessionFile({
+  sessionFile = defaultIpcSessionFile(),
+  protector = defaultOsSecretProtector(),
+} = {}) {
+  const st = await lstat(sessionFile);
+  if (st.isSymbolicLink() || !st.isFile()) {
+    throw new Error('refusing to read non-regular or symlink IPC session handoff file');
+  }
+  if (platform() !== 'win32' && (st.mode & 0o077) !== 0) {
+    throw new Error('refusing to read IPC session handoff file with group/other permissions');
+  }
+  const raw = JSON.parse(await readFile(sessionFile, 'utf8'));
+  if (!raw || raw.version !== 1 || typeof raw.ipcPath !== 'string' || typeof raw.protectedSecretB64 !== 'string' || !raw.protectedSecretB64.trim()) {
+    throw new Error('malformed IPC session handoff file');
+  }
+  assertLocalIpcPathOnly(raw.ipcPath);
+  const plain = protector.unprotect(Buffer.from(raw.protectedSecretB64, 'base64'));
+  const sessionSecret = Buffer.from(plain).toString('utf8');
+  if (Buffer.isBuffer(plain)) plain.fill(0);
+  if (!sessionSecret || sessionSecret.length < 16) {
+    throw new Error('unwrapped IPC session secret is invalid');
+  }
+  return {
+    ipcPath: raw.ipcPath,
+    sessionSecret,
+    pid: raw.pid ?? null,
+    scheme: raw.scheme || null,
+    updatedAt: raw.updatedAt || null,
+  };
+}
+
+export async function removeIpcSessionFile(sessionFile = defaultIpcSessionFile()) {
+  try { await unlink(sessionFile); } catch {}
 }

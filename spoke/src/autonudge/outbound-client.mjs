@@ -1,11 +1,12 @@
 // Outbound-only TLS Relay Client for Commercial Spoke:
 // - ZERO TCP listeners opened on the client machine.
-// - Primary transport: outbound WSS (WebSocket over TLS) with mutual app-layer
-//   Ed25519 device auth assertions.
-// - Automatic fallback: outbound HTTPS long-poll (POST /wake/v1/poll) when WS is
-//   unavailable or blocked by corporate proxy.
+// - Primary transport: outbound WSS (WebSocket over TLS) or persistent outbound
+//   HTTPS SSE event subscription (GET /wake/v1/events) with mutual app-layer
+//   Ed25519 device auth assertions — event-driven push, zero periodic model polling.
+// - Automatic fallback: outbound HTTPS long-poll (POST /wake/v1/poll) only when
+//   streaming endpoints are unavailable or blocked by a restrictive proxy.
 // - Exponential backoff with full jitter; sends durable per-seat cursors on
-//   connect/poll; flushes durable ACK outbox on reconnect.
+//   subscribe/connect; flushes durable ACK outbox on reconnect.
 
 import { sha256Hex } from '../../hands-mcp/src/shared/wake-protocol.mjs';
 
@@ -31,6 +32,7 @@ export function computeJitteredBackoff(currentDelayMs, random = Math.random) {
 export function createOutboundWakeClient({
   relayUrl,
   wsUrl = null,
+  preferEvents = true,
   deviceIdentity,
   getCursors = async () => ({}),
   onWakeEnvelope,
@@ -55,7 +57,7 @@ export function createOutboundWakeClient({
 
   let stopped = false;
   let state = 'idle';
-  let transport = wsTarget && webSocketFactory ? 'websocket' : 'long-poll';
+  let transport = wsTarget && webSocketFactory ? 'websocket' : (preferEvents ? 'sse' : 'long-poll');
   let delayMs = BACKOFF_BASE_MS;
   let timer = null;
   let activeCtrl = null;
@@ -170,13 +172,101 @@ export function createOutboundWakeClient({
     await flushPendingAcks();
   }
 
+  async function runSseOnce() {
+    if (stopped) return;
+    setStatus('connecting');
+    await flushPendingAcks();
+    const cursors = await getCursors();
+    const assertion = deviceIdentity.signAssertion({ method: 'GET', path: '/wake/v1/events' });
+    activeCtrl = new AbortController();
+    const res = await fetchImpl(`${httpsBase}/wake/v1/events`, {
+      method: 'GET',
+      redirect: 'error',
+      headers: {
+        accept: 'text/event-stream',
+        'x-helmian-tenant': deviceIdentity.tenantId,
+        'x-helmian-device': deviceIdentity.deviceId,
+        'x-helmian-device-auth': JSON.stringify(assertion),
+        'x-helmian-cursors': JSON.stringify(cursors || {}),
+      },
+      signal: activeCtrl.signal,
+    });
+    if (res.status === 401 || res.status === 403) {
+      lastError = `relay rejected device (${res.status})`;
+      setStatus('revoked_or_unauthorized', { status: res.status });
+      stopped = true;
+      return;
+    }
+    const contentType = res.headers && typeof res.headers.get === 'function'
+      ? String(res.headers.get('content-type') || '')
+      : '';
+    if (res.status === 404 || res.status === 405 || res.status === 501 || (res.ok && !/text\/event-stream/i.test(contentType))) {
+      // Relay does not expose SSE yet -> gracefully fall back to HTTPS long-poll.
+      transport = 'long-poll';
+      return runLongPollOnce();
+    }
+    if (!res.ok) {
+      throw new Error(`relay events HTTP ${res.status}`);
+    }
+    lastConnectedAt = new Date().toISOString();
+    lastError = null;
+    delayMs = BACKOFF_BASE_MS;
+    setStatus('connected');
+
+    if (!res.body || typeof res.body.getReader !== 'function') {
+      transport = 'long-poll';
+      return;
+    }
+    const reader = res.body.getReader();
+    const decoder = new TextDecoder();
+    let buffer = '';
+
+    async function processFrame(frameText) {
+      if (stopped) return;
+      let eventType = 'message';
+      const dataLines = [];
+      for (const rawLine of frameText.split(/\r?\n/)) {
+        if (!rawLine || rawLine.startsWith(':')) continue;
+        if (rawLine.startsWith('event:')) eventType = rawLine.slice(6).trim();
+        else if (rawLine.startsWith('data:')) dataLines.push(rawLine.slice(5).trimStart());
+      }
+      if (!dataLines.length) return;
+      if (eventType !== 'wake' && eventType !== 'message') return;
+      let parsed;
+      try { parsed = JSON.parse(dataLines.join('\n')); } catch { return; }
+      const env = parsed?.envelope || parsed;
+      if (env && typeof env === 'object' && typeof env.payload === 'string' && typeof env.signature === 'string') {
+        await onWakeEnvelope(env);
+        await flushPendingAcks();
+      }
+    }
+
+    try {
+      while (!stopped) {
+        const { value, done } = await reader.read();
+        if (done) break;
+        buffer += decoder.decode(value, { stream: true });
+        let sep;
+        while ((sep = buffer.indexOf('\n\n')) >= 0) {
+          const frame = buffer.slice(0, sep);
+          buffer = buffer.slice(sep + 2);
+          await processFrame(frame);
+        }
+      }
+      if (buffer.trim()) await processFrame(buffer);
+    } finally {
+      try { reader.releaseLock(); } catch {}
+    }
+  }
+
   function runLoop() {
     if (stopped) return;
     if (transport === 'websocket' && wsTarget && webSocketFactory) {
       openWebSocket();
       return;
     }
-    runLongPollOnce().then(
+    const step = transport === 'sse' ? runSseOnce() : runLongPollOnce();
+    step.then(
       () => {
         if (!stopped) timer = setTimer(runLoop, 10);
       },

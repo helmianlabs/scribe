@@ -62,17 +62,52 @@ export function createWakeRelay({
   signingKey = createRelaySigningKey(),
   deviceRegistry,
   pollWaitMs = 25_000,
+  heartbeatMs = 25_000,
   now = Date.now,
 } = {}) {
   if (!deviceRegistry) throw new TypeError('deviceRegistry is required');
   // `${tenantId}:${deviceId}` -> [{ id, seatId, provider, messageId, threadId, correlationId, acked, createdAt }]
   const recordsByDevice = new Map();
   const waiters = new Map(); // `${tenantId}:${deviceId}` -> [resolveFn]
+  const subscribers = new Map(); // `${tenantId}:${deviceId}` -> Set<{ res, cursors, close }>
 
   function listFor(map, key) {
     let arr = map.get(key);
     if (!arr) { arr = []; map.set(key, arr); }
     return arr;
+  }
+
+  function subscriberSetFor(key) {
+    let set = subscribers.get(key);
+    if (!set) { set = new Set(); subscribers.set(key, set); }
+    return set;
+  }
+
+  function mintEnvelopeForRecord(rec) {
+    const claims = buildWakeClaims({
+      tenantId: rec.tenantId,
+      deviceId: rec.deviceId,
+      seatId: rec.seatId,
+      provider: rec.provider,
+      messageId: rec.messageId,
+      threadId: rec.threadId,
+      correlationId: rec.correlationId,
+      iat: Math.floor(now() / 1000),
+    });
+    const envelope = signWakeEnvelope(signingKey, claims);
+    rec.lastEnvelopeId = claims.envelopeId;
+    rec.issuedEnvelopeIds.add(claims.envelopeId);
+    return envelope;
+  }
+
+  function writeSseWake(res, envelope) {
+    if (res.writableEnded || res.destroyed) return false;
+    try {
+      res.write(`event: wake\ndata: ${JSON.stringify(envelope)}\n\n`);
+      return true;
+    } catch {
+      return false;
+    }
   }
 
   /**
@@ -102,6 +137,18 @@ export function createWakeRelay({
       createdAt: now(),
     };
     list.push(rec);
+    // Push immediately to active outbound SSE event subscribers for this device.
+    const subs = subscribers.get(key);
+    if (subs && subs.size > 0) {
+      for (const sub of [...subs]) {
+        const seatCursor = Number(sub.cursors?.[rec.seatId] || 0);
+        if (rec.messageId <= seatCursor) continue;
+        const envelope = mintEnvelopeForRecord(rec);
+        if (!writeSseWake(sub.res, envelope)) {
+          sub.close();
+        }
+      }
+    }
     const ws = listFor(waiters, key);
     while (ws.length) {
       const fn = ws.shift();
@@ -118,20 +165,7 @@ export function createWakeRelay({
       if (rec.acked) continue;
       const seatCursor = Number(cursors?.[rec.seatId] || 0);
       if (rec.messageId <= seatCursor) continue;
-      const claims = buildWakeClaims({
-        tenantId: rec.tenantId,
-        deviceId: rec.deviceId,
-        seatId: rec.seatId,
-        provider: rec.provider,
-        messageId: rec.messageId,
-        threadId: rec.threadId,
-        correlationId: rec.correlationId,
-        iat: Math.floor(now() / 1000),
-      });
-      const envelope = signWakeEnvelope(signingKey, claims);
-      rec.lastEnvelopeId = claims.envelopeId;
-      rec.issuedEnvelopeIds.add(claims.envelopeId);
-      out.push(envelope);
+      out.push(mintEnvelopeForRecord(rec));
     }
     return out;
   }
@@ -190,12 +224,13 @@ export function createWakeRelay({
 
   /**
    * Zero-dependency Node HTTP handler mounting:
-   *   GET  /wake/v1/keys  (public relay Ed25519 key for pinning)
-   *   POST /wake/v1/poll  (mutual device-auth long-poll returning signed envelopes)
-   *   POST /wake/v1/ack   (mutual device-auth ACK after Spoke confirms read/reply)
+   *   GET  /wake/v1/keys   (public relay Ed25519 key for pinning)
+   *   GET  /wake/v1/events (mutual device-auth SSE outbound event subscription)
+   *   POST /wake/v1/poll   (mutual device-auth long-poll fallback returning signed envelopes)
+   *   POST /wake/v1/ack    (mutual device-auth ACK after Spoke confirms read/reply)
    * Works directly with `http.createServer(relay.handleRequest)` or Express `app.use(relay.createRouter())`.
    */
-  async function authenticateRequest(req, expectedPath, rawBody) {
+  async function authenticateRequest(req, expectedPath, rawBody = null) {
     const tenantId = String(req.headers['x-helmian-tenant'] || '');
     const deviceId = String(req.headers['x-helmian-device'] || '');
     const rawAuth = String(req.headers['x-helmian-device-auth'] || '');
@@ -211,16 +246,74 @@ export function createWakeRelay({
       assertion,
       method: req.method,
       path: expectedPath,
-      bodyHash: sha256Hex(rawBody),
+      bodyHash: rawBody == null ? null : sha256Hex(rawBody),
     });
     if (!check.ok) return { ok: false, status: check.status || 401, error: check.error };
     return { ok: true, identity: { tenantId, deviceId, keyId: check.device.keyId } };
   }
 
+  function parseCursorsFromRequest(req, parsedUrl) {
+    const raw = req.headers['x-helmian-cursors'] || parsedUrl.searchParams.get('cursors') || '';
+    if (!raw) return {};
+    try {
+      const obj = JSON.parse(String(raw));
+      return obj && typeof obj === 'object' && !Array.isArray(obj) ? obj : {};
+    } catch {
+      return {};
+    }
+  }
+
   async function handleRequest(req, res) {
-    const pathname = new URL(req.url || '/', 'http://localhost').pathname;
+    const parsedUrl = new URL(req.url || '/', 'http://localhost');
+    const pathname = parsedUrl.pathname;
     if (req.method === 'GET' && pathname === '/wake/v1/keys') {
       sendJson(res, 200, { alg: 'Ed25519', keyId: signingKey.keyId, publicKeyJwk: signingKey.publicKeyJwk });
+      return true;
+    }
+    if (req.method === 'GET' && pathname === '/wake/v1/events') {
+      const auth = await authenticateRequest(req, '/wake/v1/events', null);
+      if (!auth.ok) {
+        sendJson(res, auth.status, { error: auth.error });
+        return true;
+      }
+      const key = `${auth.identity.tenantId}:${auth.identity.deviceId}`;
+      const cursors = parseCursorsFromRequest(req, parsedUrl);
+      res.writeHead(200, {
+        'content-type': 'text/event-stream; charset=utf-8',
+        'cache-control': 'no-store, no-transform',
+        connection: 'keep-alive',
+        'x-accel-buffering': 'no',
+      });
+      res.write(': connected\n\n');
+      const set = subscriberSetFor(key);
+      let hb = null;
+      const sub = {
+        res,
+        cursors,
+        close() {
+          if (hb) { clearInterval(hb); hb = null; }
+          set.delete(sub);
+          if (set.size === 0) subscribers.delete(key);
+        },
+      };
+      set.add(sub);
+      // Replay any unacked envelopes above cursor immediately upon subscribe.
+      const pending = buildSignedEnvelopesForDevice(auth.identity.tenantId, auth.identity.deviceId, cursors);
+      for (const env of pending) {
+        if (!writeSseWake(res, env)) {
+          sub.close();
+          return true;
+        }
+      }
+      if (heartbeatMs > 0) {
+        hb = setInterval(() => {
+          if (res.writableEnded || res.destroyed) { sub.close(); return; }
+          try { res.write(': keepalive\n\n'); } catch { sub.close(); }
+        }, heartbeatMs);
+        hb.unref?.();
+      }
+      req.on('close', () => sub.close());
+      res.on('close', () => sub.close());
       return true;
     }
     if (req.method === 'POST' && (pathname === '/wake/v1/poll' || pathname === '/wake/v1/ack')) {
@@ -297,6 +390,18 @@ export function createWakeRelay({
     pendingCount(tenantId, deviceId) {
       const list = recordsByDevice.get(`${tenantId}:${deviceId}`) || [];
       return list.filter((r) => !r.acked).length;
+    },
+    subscriberCount(tenantId, deviceId) {
+      const set = subscribers.get(`${tenantId}:${deviceId}`);
+      return set ? set.size : 0;
+    },
+    closeAllSubscribers() {
+      for (const set of [...subscribers.values()]) {
+        for (const sub of [...set]) {
+          sub.close();
+          try { sub.res.end(); } catch {}
+        }
+      }
     },
   };
 }

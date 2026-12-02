@@ -5,7 +5,8 @@
 // and connects locally to Spoke over the ACL-hardened session Named Pipe / UDS.
 // ZERO TCP listeners, ZERO open ports, ZERO localhost HTTP.
 
-import { connectLocalIpc } from '../src/autonudge/local-ipc.mjs';
+import { pathToFileURL } from 'node:url';
+import { connectLocalIpc, defaultIpcSessionFile, readIpcSessionFile } from '../src/autonudge/local-ipc.mjs';
 
 export function encodeNativeMessage(obj) {
   const body = Buffer.from(JSON.stringify(obj), 'utf8');
@@ -29,19 +30,53 @@ export function createNativeMessageDecoder(onMessage) {
   };
 }
 
+export async function resolveNativeHostIpcConfig({
+  ipcPath = process.env.HELMIAN_SPOKE_IPC_PATH,
+  sessionSecret = process.env.HELMIAN_SPOKE_IPC_SECRET,
+  sessionFile = process.env.HELMIAN_SPOKE_IPC_SESSION_FILE || defaultIpcSessionFile(),
+  protector = undefined,
+} = {}) {
+  if (ipcPath && sessionSecret) {
+    return { ipcPath, sessionSecret, source: 'env' };
+  }
+  const discovered = await readIpcSessionFile({
+    sessionFile,
+    ...(protector ? { protector } : {}),
+  });
+  return {
+    ipcPath: ipcPath || discovered.ipcPath,
+    sessionSecret: sessionSecret || discovered.sessionSecret,
+    source: 'session-file',
+  };
+}
+
 export async function runNativeHost({
   ipcPath = process.env.HELMIAN_SPOKE_IPC_PATH,
   sessionSecret = process.env.HELMIAN_SPOKE_IPC_SECRET,
+  sessionFile = process.env.HELMIAN_SPOKE_IPC_SESSION_FILE || defaultIpcSessionFile(),
+  protector = undefined,
   input = process.stdin,
   output = process.stdout,
+  onClose = () => {},
 } = {}) {
-  const conn = await connectLocalIpc({ ipcPath, sessionSecret, clientId: 'helmian-guard-native-host' });
+  const resolved = await resolveNativeHostIpcConfig({ ipcPath, sessionSecret, sessionFile, protector });
+  const conn = await connectLocalIpc({
+    ipcPath: resolved.ipcPath,
+    sessionSecret: resolved.sessionSecret,
+    clientId: 'helmian-guard-native-host',
+  });
   conn.onPush((msg) => {
     output.write(encodeNativeMessage(msg));
   });
+  conn.onClose(() => {
+    onClose();
+  });
   const decode = createNativeMessageDecoder(async (msg) => {
     try {
-      const reply = await conn.request(msg);
+      const outbound = msg && typeof msg === 'object' && msg.id != null
+        ? { ...msg, wakeRequestId: msg.wakeRequestId ?? msg.id }
+        : msg;
+      const reply = await conn.request(outbound);
       output.write(encodeNativeMessage(reply));
     } catch (err) {
       output.write(encodeNativeMessage({ ok: false, error: err.message }));
@@ -52,8 +87,11 @@ export async function runNativeHost({
   return conn;
 }
 
-if (process.argv[1] && process.argv[1].endsWith('autonudge-native-host.mjs')) {
-  runNativeHost().catch((err) => {
+const isMain = process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href;
+if (isMain) {
+  runNativeHost({
+    onClose: () => process.exit(0),
+  }).catch((err) => {
     process.stderr.write(`native host error: ${err.message}\n`);
     process.exit(1);
   });

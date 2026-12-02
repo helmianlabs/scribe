@@ -90,7 +90,29 @@ function scrubSchema(node) {
   return node;
 }
 
-function buildFacadeServer({ config, backends, auth }) {
+function extractCommittedCourierMessage(result) {
+  if (!result || result.isError) return null;
+  let payload = result.structuredContent && typeof result.structuredContent === 'object'
+    ? result.structuredContent
+    : null;
+  if (!payload && Array.isArray(result.content)) {
+    const txt = result.content.filter((c) => c && c.type === 'text').map((c) => c.text || '').join('').trim();
+    if (txt.startsWith('{')) {
+      try { payload = JSON.parse(txt); } catch { payload = null; }
+    }
+  }
+  const m = payload?.message;
+  if (!m || typeof m !== 'object' || !Number.isInteger(Number(m.id)) || Number(m.id) < 1) return null;
+  // Metadata only — NEVER copy subject, body, prompt, or secrets into wake events.
+  return {
+    messageId: Number(m.id),
+    threadId: m.thread_id == null ? Number(m.id) : Number(m.thread_id),
+    to: String(m.to || '').trim().toLowerCase(),
+    from: String(m.from || '').trim().toLowerCase(),
+  };
+}
+
+function buildFacadeServer({ config, backends, auth, wakeRelay = null, resolveWakeTargets = null }) {
   const have = Array.isArray(auth?.scopes) ? auth.scopes : [];
   const server = new Server(
     { name: config.flavour === 'scribe' ? 'Scribe' : 'Helmian', version: '1.1.0' },
@@ -145,6 +167,36 @@ function buildFacadeServer({ config, backends, auth }) {
     try {
       const result = await backends.callTool(pol.backend, name, args);
       console.log(`door: tools/call ${name} -> ${pol.backend} ok client=${auth?.clientId || 'unknown'}`);
+      if (name === 'send_message' && wakeRelay && typeof resolveWakeTargets === 'function') {
+        try {
+          const committed = extractCommittedCourierMessage(result);
+          if (committed && committed.to) {
+            const targets = await Promise.resolve(resolveWakeTargets(committed));
+            for (const t of Array.isArray(targets) ? targets : []) {
+              if (!t || !t.tenantId || !t.deviceId || !t.seatId || !t.provider) continue;
+              const targetSeat = String(t.seatId).trim().toLowerCase();
+              if (!targetSeat) continue;
+              // Strict recipient isolation: direct mail wakes ONLY its named recipient;
+              // broadcast ('all') wakes every non-sender target.
+              if (committed.to === 'all') {
+                if (targetSeat === committed.from) continue;
+              } else if (targetSeat !== committed.to) {
+                continue;
+              }
+              wakeRelay.enqueueScribeEvent({
+                tenantId: String(t.tenantId),
+                deviceId: String(t.deviceId),
+                seatId: targetSeat,
+                provider: String(t.provider),
+                messageId: committed.messageId,
+                threadId: committed.threadId,
+              });
+            }
+          }
+        } catch (wakeErr) {
+          console.error('door: wake enqueue error (send_message unaffected):', wakeErr?.message || wakeErr);
+        }
+      }
       return result;
     } catch (err) {
       console.error(`door: tools/call ${name} -> ${pol.backend} failed:`, err.message);
@@ -155,7 +207,7 @@ function buildFacadeServer({ config, backends, auth }) {
   return server;
 }
 
-export function createApp({ config, oauth, backends }) {
+export function createApp({ config, oauth, backends, wakeRelay = null, resolveWakeTargets = null }) {
   const app = express();
   app.disable('x-powered-by');
   app.set('trust proxy', 1);
@@ -299,7 +351,7 @@ export function createApp({ config, oauth, backends }) {
   });
   app.post(config.mcpPath, bearer, express.json({ limit: '1mb' }), async (req, res) => {
     const transport = new StreamableHTTPServerTransport({ sessionIdGenerator: undefined, enableJsonResponse: true });
-    const server = buildFacadeServer({ config, backends, auth: req.auth || {} });
+    const server = buildFacadeServer({ config, backends, auth: req.auth || {}, wakeRelay, resolveWakeTargets });
     res.on('close', () => { transport.close(); server.close(); });
     try {
       await server.connect(transport);
@@ -310,6 +362,13 @@ export function createApp({ config, oauth, backends }) {
   });
   app.get(config.mcpPath, bearer, (_req, res) => res.status(405).json({ jsonrpc: '2.0', error: { code: -32000, message: 'Method not allowed. Use POST.' }, id: null }));
   app.delete(config.mcpPath, bearer, (_req, res) => res.status(405).end());
+
+  // ── Event-driven AutoNudge Wake Relay (opt-in when wakeRelay is supplied) ──
+  // Exposes GET /wake/v1/keys, GET /wake/v1/events (SSE subscription),
+  // POST /wake/v1/poll (long-poll fallback), POST /wake/v1/ack.
+  if (wakeRelay && typeof wakeRelay.createRouter === 'function') {
+    app.use(wakeRelay.createRouter());
+  }
 
   // ── Scribe approvals: the owner's page for Guard decisions ────────────
   app.use(approvalsRouter({ config }));
