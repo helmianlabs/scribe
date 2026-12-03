@@ -8,6 +8,7 @@
 [![License: BUSL 1.1](https://img.shields.io/badge/license-BUSL%201.1-blue.svg)](LICENSE)
 [![MCP server](https://img.shields.io/badge/MCP-server-black.svg)](https://modelcontextprotocol.io)
 [![Website](https://img.shields.io/badge/site-scribemem.helmian.cloud-0f766e)](https://scribemem.helmian.cloud)
+[![helmianlabs/scribe MCP server](https://glama.ai/mcp/servers/helmianlabs/scribe/badges/score.svg)](https://glama.ai/mcp/servers/helmianlabs/scribe)
 
 </div>
 
