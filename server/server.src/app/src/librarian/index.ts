@@ -12,3 +12,4 @@ export * from './graph.js';
 export { ENTITY_RULE_IDS, ENTITY_SHELVES, withoutEntityShelves } from './entities.js';
 export { GENERIC_VOCAB, type VocabPack } from './vocab.js';
 export { OWNER_VOCAB } from './vocabOwner.js';
+export * from './semanticLexicon.js';
