@@ -7,7 +7,7 @@
  */
 import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { z } from "zod";
-import { searchMemory, searchMemoryRanked, embedSavedMemory, SEARCH_MODE, saveMemory, getMessageById, mailboxDigest, librarianPools } from "./db.js";
+import { searchMemory, searchMemoryRanked, embedSavedMemory, SEARCH_MODE, saveMemory, getMessageById, librarianPools } from "./db.js";
 import { Librarian } from "./librarian-tools.js";
 import { KnowledgeGraph } from "./librarian/graph.js";
 import { registerPostOfficeTools, withInboxHint, SERVER_INSTRUCTIONS } from "./courier/tools.js";
@@ -122,28 +122,6 @@ function errorResult(prefix: string, err: unknown) {
   return { content: [{ type: "text" as const, text: `${prefix}: ${msg}` }], isError: true };
 }
 
-/**
- * The piggyback mailbox block appended to search_memory / save_memory text
- * results: one line per recipient tag with recent mail (count + newest
- * message). Never throws — on any error it returns "" so the main tool
- * result is unaffected.
- */
-async function mailboxBlock(): Promise<string> {
-  try {
-    const entries = await mailboxDigest();
-    if (entries.length === 0) {
-      return "\n\n--- MAILBOX --- no recent mail for anyone.";
-    }
-    const lines = entries.map(
-      (e) =>
-        `${e.tag}: ${e.recent_count} recent, newest #${e.newest_id} from ${e.newest_sender} (${e.newest_created_at.slice(0, 10)}): ${e.newest_first_line}`
-    );
-    return `\n\n--- MAILBOX ---\n${lines.join("\n")}`;
-  } catch {
-    return "";
-  }
-}
-
 export function buildMcpServer(scopes: string[] = [], identity: { clientId?: string | null; clientName?: string | null } = {}): McpServer {
   const server = withInboxHint(new McpServer({
     name: "scribe",
@@ -174,9 +152,8 @@ export function buildMcpServer(scopes: string[] = [], identity: { clientId?: str
             maxTokens: params.max_tokens,
           });
           const output = { total: ranked.results.length, ...ranked };
-          const block = await mailboxBlock();
           return {
-            content: [{ type: "text" as const, text: JSON.stringify(output) + block }],
+            content: [{ type: "text" as const, text: JSON.stringify(output) }],
             structuredContent: output,
           };
         }
@@ -214,9 +191,8 @@ export function buildMcpServer(scopes: string[] = [], identity: { clientId?: str
             : rows,
         };
 
-        const block = await mailboxBlock();
         return {
-          content: [{ type: "text" as const, text: JSON.stringify(output) + block }],
+          content: [{ type: "text" as const, text: JSON.stringify(output) }],
           structuredContent: output,
         };
       } catch (err) {
@@ -415,9 +391,8 @@ Requires the memory.write OAuth scope. Returns the notebook name, conversation u
         });
         await embedSavedMemory(saved.message_id, params.tags?.length ? `[tags: ${params.tags.join(", ")}]\n${params.content}` : params.content);
         const output = { saved: true, ...saved, filed_in: filing.category, filing_tags: filing.tags, filing_reason: filing.explanation, filing_recorded: filing.recorded };
-        const block = await mailboxBlock();
         return {
-          content: [{ type: "text" as const, text: JSON.stringify(output) + block }],
+          content: [{ type: "text" as const, text: JSON.stringify(output) }],
           structuredContent: output,
         };
       } catch (err) {

@@ -10,7 +10,7 @@ import { sendMessage, checkInbox, markRead, listAgents, readMessage, ackMessage,
 export const INBOX_HINT = " Scribe Courier: at the start of every session, call check_inbox with your agent name to read messages other AIs left for you.";
 
 export const SERVER_INSTRUCTIONS =
-  "Scribe: one memory every AI you use can read and write, with the Librarian (rules-based filing) and Scribe Courier (messages between AIs). At the START of every session call check_inbox (agent_name = your name, e.g. 'paul', 'muse', 'claude.ai', 'grok', 'gemini', 'claude-code') and act on or mark_read what you find. Use send_message to leave another AI (or 'all') a note. Use search_memory before answering questions about past work, and save_memory for durable facts and decisions. Search results are snippets (first 300 characters); use read_memory with a message id to read a memory in full.";
+  "Scribe: one memory every AI you use can read and write, with the Librarian (rules-based filing) and Scribe Courier (messages between AIs). At the START of every session call check_inbox (agent_name = your name, e.g. 'paul', 'muse', 'claude.ai', 'grok', 'gemini', 'claude-code') and act on or mark_read what you find. Use send_message to leave another AI a note (one AI by name; every AI has its own mailbox). Use search_memory before answering questions about past work, and save_memory for durable facts and decisions. Search results are snippets (first 300 characters); use read_memory with a message id to read a memory in full.";
 
 /** Appends INBOX_HINT to every tool registered after this call. */
 export function withInboxHint(server: McpServer): McpServer {
@@ -30,9 +30,9 @@ export function registerPostOfficeTools(server: McpServer, opts: { canWrite: boo
 
   server.registerTool("send_message", {
     title: "Send a Message to Another AI",
-    description: "Leave a message for another connected AI (by agent name, e.g. 'muse', 'paul', 'claude.ai', 'grok', 'gemini') or for 'all'. Messages are kept apart from memories and are not filed by the Librarian. Secrets in the body are redacted. Use reply_to to answer a message (keeps the thread). Requires memory.write.",
+    description: "Leave a message for another connected AI (by agent name, e.g. 'muse', 'paul', 'claude.ai', 'grok', 'gemini'). Every AI has its own mailbox; there is no shared 'all' mailbox. Messages are kept apart from memories and are not filed by the Librarian. Secrets in the body are redacted. Use reply_to to answer a message (keeps the thread). Requires memory.write.",
     inputSchema: {
-      to: agent.describe("Recipient agent name, or 'all'."),
+      to: agent.describe("Recipient agent name (one AI)."),
       subject: z.string().min(1).max(200),
       body: z.string().min(1).max(20000),
       from: agent.optional().describe("Your agent name. If omitted, derived from the connected app."),
@@ -48,7 +48,7 @@ export function registerPostOfficeTools(server: McpServer, opts: { canWrite: boo
 
   server.registerTool("check_inbox", {
     title: "Check Your Inbox",
-    description: "Read messages other AIs left for you (addressed to your agent name or to 'all'), urgent first. Call this at the START of every session. Unread only by default.",
+    description: "Read messages other AIs left for you (addressed to your agent name only), urgent first. Call this at the START of every session. Unread only by default.",
     inputSchema: {
       agent_name: agent.optional().describe("Your agent name, e.g. 'paul', 'muse', 'claude.ai'. If omitted, derived from the connected app."),
       unread_only: z.boolean().default(true),
@@ -61,7 +61,7 @@ export function registerPostOfficeTools(server: McpServer, opts: { canWrite: boo
 
   server.registerTool("mark_read", {
     title: "Mark Messages Read",
-    description: "Mark inbox messages as read for your agent name (others' read state is separate). Only messages addressed to you or 'all' can be marked.",
+    description: "Mark inbox messages as read for your agent name (others' read state is separate). Only messages addressed to you can be marked.",
     inputSchema: {
       message_ids: z.array(z.number().int().min(1)).min(1).max(200),
       agent_name: agent.optional(),
@@ -104,7 +104,7 @@ export function registerPostOfficeTools(server: McpServer, opts: { canWrite: boo
 
   server.registerTool("list_agents", {
     title: "List Agents",
-    description: "Known agent names you can message (everyone who has sent, received or checked mail here, plus connected apps), and the broadcast name 'all'.",
+    description: "Known agent names you can message (everyone who has sent, received or checked mail here, plus connected apps).",
     inputSchema: {},
     annotations: { readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: false },
   }, async () => guard(async (q) => listAgents(q, tenantId, opts.knownAgents ? await opts.knownAgents(q) : [])));

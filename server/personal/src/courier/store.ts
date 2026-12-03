@@ -53,7 +53,9 @@ export async function sendMessage(q: Q, tenantId: string, p: SendParams, id: Ide
   const from = resolveSender(p.from, id);
   const toRaw = agentName(p.to);
   const to = toRaw ? canonicalMailbox(toRaw) : null;
-  if (!to) throw new PostOfficeError("'to' must be an agent name or 'all'.");
+  if (!to) throw new PostOfficeError("'to' must be an agent name.");
+  // Troy's rule (Dec 3 2026): every AI has its own mailbox. A letter is for one AI only; there is no shared 'all' mailbox.
+  if (to === BROADCAST) throw new PostOfficeError("Scribe mailboxes are individual: send the letter to one AI by name (for example 'mistral'). 'all' is not a mailbox.");
   const priority: Priority = PRIORITIES.includes(p.priority as Priority) ? (p.priority as Priority) : "normal";
   let thread: number | null = p.thread_id ?? null;
   if (p.reply_to) {
@@ -84,13 +86,13 @@ export async function checkInbox(q: Q, tenantId: string, p: { agent_name?: strin
   const r = await q.query(
     `SELECT m.*, rd.read_at FROM agent_messages m
      LEFT JOIN agent_message_reads rd ON rd.tenant_id = m.tenant_id AND rd.message_id = m.id AND rd.agent = $2
-     WHERE m.tenant_id = $1 AND (m.to_agent = $2 OR (m.to_agent = 'all' AND m.from_agent <> $2))
+     WHERE m.tenant_id = $1 AND m.to_agent = $2
        ${unread ? "AND rd.read_at IS NULL" : ""}
      ORDER BY CASE m.priority WHEN 'urgent' THEN 0 WHEN 'high' THEN 1 WHEN 'normal' THEN 2 ELSE 3 END, m.created_at ASC, m.id ASC
      LIMIT $3`, [tenantId, me, lim]);
   const count = await q.query(
     `SELECT count(*)::int AS n FROM agent_messages m
-     WHERE m.tenant_id = $1 AND (m.to_agent = $2 OR (m.to_agent = 'all' AND m.from_agent <> $2))
+     WHERE m.tenant_id = $1 AND m.to_agent = $2
        AND NOT EXISTS (SELECT 1 FROM agent_message_reads rd WHERE rd.tenant_id = m.tenant_id AND rd.message_id = m.id AND rd.agent = $2)`, [tenantId, me]);
   await receipt(q, tenantId, r.rows.map((x: any) => Number(x.id)), me, "delivered");
   const out: Record<string, unknown> = { agent: me, unread_total: count.rows[0].n, returned: r.rows.length, messages: r.rows.map(row) };
@@ -111,7 +113,7 @@ export async function markRead(q: Q, tenantId: string, p: { message_ids: number[
   const r = await q.query(
     `INSERT INTO agent_message_reads (tenant_id, message_id, agent)
      SELECT $1, m.id, $2 FROM agent_messages m
-     WHERE m.tenant_id = $1 AND m.id = ANY($3::bigint[]) AND (m.to_agent = $2 OR m.to_agent = 'all')
+     WHERE m.tenant_id = $1 AND m.id = ANY($3::bigint[]) AND m.to_agent = $2
      ON CONFLICT DO NOTHING RETURNING message_id`, [tenantId, me, ids]);
   const marked = r.rows.map((x) => Number(x.message_id));
   await receipt(q, tenantId, await addressed(q, tenantId, ids, me), me, "read");
@@ -127,7 +129,7 @@ async function addressed(q: Q, tenantId: string, ids: number[], me: string): Pro
   if (!ids.length) return [];
   const r = await q.query(
     `SELECT id FROM agent_messages WHERE tenant_id = $1 AND id = ANY($2::bigint[])
-       AND (to_agent = $3 OR (to_agent = 'all' AND from_agent <> $3))`, [tenantId, ids, me]);
+       AND to_agent = $3`, [tenantId, ids, me]);
   return r.rows.map((x: any) => Number(x.id));
 }
 
@@ -211,7 +213,7 @@ export async function unreadSummary(q: Q, tenantId: string, agentRaw: string, si
   const a = agentName(agentRaw);
   if (!a || a === BROADCAST) throw new PostOfficeError("Pass a mailbox name, e.g. 'paul'.");
   const me = canonicalMailbox(a);
-  const where = `m.tenant_id = $1 AND (m.to_agent = $2 OR (m.to_agent = 'all' AND m.from_agent <> $2))
+  const where = `m.tenant_id = $1 AND m.to_agent = $2
        AND NOT EXISTS (SELECT 1 FROM agent_message_reads rd WHERE rd.tenant_id = m.tenant_id AND rd.message_id = m.id AND rd.agent = $2)`;
   const c = await q.query(`SELECT count(*)::int AS n, max(m.id) AS newest FROM agent_messages m WHERE ${where}`, [tenantId, me]);
   const fresh = await q.query(
@@ -242,8 +244,8 @@ export interface CourierMailboxStatusEntry {
  * Tenant-scoped Courier status for the doorbell feed.
  *
  * A mailbox is one recipient agent in this tenant. "Waiting" is precise in
- * Courier: a message addressed to that agent — or a broadcast from another
- * agent — for which that agent has no row in agent_message_reads. The newest
+ * Courier: a message addressed to that agent (its own mailbox only; there is
+ * no shared mailbox) for which that agent has no row in agent_message_reads. The newest
  * field summarizes the newest waiting message, using its actual Courier
  * subject. Unlike the self-host memory-tag feed, there is no 14-day window:
  * explicit per-agent read state, not recency, defines whether mail waits.
@@ -265,8 +267,7 @@ export async function courierMailboxStatus(q: Q, tenantId: string): Promise<Cour
        FROM agents recipient
        JOIN agent_messages m
          ON m.tenant_id = $1
-        AND (m.to_agent = recipient.name
-             OR (m.to_agent = $2 AND m.from_agent <> recipient.name))
+        AND m.to_agent = recipient.name
        WHERE NOT EXISTS (
          SELECT 1
          FROM agent_message_reads rd
@@ -319,5 +320,5 @@ export async function listAgents(q: Q, tenantId: string, extra: Array<{ name: st
     const n = agentName(e.name);
     if (n && !agents.has(n)) agents.set(n, { name: n, clients: e.client_name ? [e.client_name] : [], first_seen: null, last_sent: null, connected_only: true });
   }
-  return { agents: [...agents.values()], mailboxes: MAILBOXES.map((m) => ({ name: m.name, label: m.label, aliases: m.aliases, legacy_tag: m.legacyTag })), broadcast: BROADCAST, note: "Send to any name here, or to 'all'. A name that has never been used is created on first message." };
+  return { agents: [...agents.values()], mailboxes: MAILBOXES.map((m) => ({ name: m.name, label: m.label, aliases: m.aliases, legacy_tag: m.legacyTag })), note: "Send to one name here. Every AI has its own mailbox; there is no shared 'all' mailbox. A name that has never been used is created on first message." };
 }
