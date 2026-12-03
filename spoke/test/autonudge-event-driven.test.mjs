@@ -96,7 +96,7 @@ test('Native IPC secure discovery: OS DPAPI handoff, zero env vars, tamper rejec
       version: 1,
       ipcPath: 'http://127.0.0.1:9999',
       protectedSecretB64: Buffer.from('x'.repeat(32)).toString('base64'),
-    }));
+    }), { mode: 0o600 });
     await assert.rejects(() => readIpcSessionFile({ sessionFile: badTcpFile, protector }), /forbidden|named pipe/i);
 
     const badVerFile = join(dir, 'bad-ver.json');
@@ -104,7 +104,7 @@ test('Native IPC secure discovery: OS DPAPI handoff, zero env vars, tamper rejec
       version: 99,
       ipcPath: started.ipcPath,
       protectedSecretB64: Buffer.from('x'.repeat(32)).toString('base64'),
-    }));
+    }), { mode: 0o600 });
     await assert.rejects(() => readIpcSessionFile({ sessionFile: badVerFile, protector }), /malformed/i);
 
     // Full Native Host <-> Named Pipe <-> BrowserWakeBridge correlated receipt round-trip
