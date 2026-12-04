@@ -1265,3 +1265,21 @@ test('REGRESSION (#2017): independent correlated read/reply verification across 
     await rm(tmpDir, { recursive: true, force: true });
   }
 });
+
+test('Troy ruling Dec 4: the knock may carry the letter subject (bounded plain string); everything else stays forbidden', () => {
+  const relayKey = createRelaySigningKey();
+  const nowMs = Date.UTC(2026, 11, 4, 16, 0, 0);
+  const base = buildWakeClaims({
+    tenantId: 'troy', deviceId: 'pc-troy', seatId: 'chatgpt', provider: 'browser', messageId: 2430, iat: Math.floor(nowMs / 1000),
+  });
+  const opts = (envelope) => ({ publicKeyX: relayKey.publicKeyX, envelope, expectedTenantId: 'troy', expectedDeviceId: 'pc-troy', now: nowMs });
+  const ok = verifyWakeEnvelope(opts(makeRawSignedEnvelope(relayKey, { ...base, subject: 'AutoNudge knock test 2026-12-04', from: 'paul' })));
+  assert.equal(ok.ok, true, ok.error);
+  assert.equal(ok.claims.subject, 'AutoNudge knock test 2026-12-04');
+  const long = verifyWakeEnvelope(opts(makeRawSignedEnvelope(relayKey, { ...base, subject: 'x'.repeat(201) })));
+  assert.equal(long.code, 'invalid-subject');
+  const ctl = verifyWakeEnvelope(opts(makeRawSignedEnvelope(relayKey, { ...base, subject: 'line1\nline2' })));
+  assert.equal(ctl.code, 'invalid-subject');
+  const body = verifyWakeEnvelope(opts(makeRawSignedEnvelope(relayKey, { ...base, subject: 's', body: 'letter text' })));
+  assert.equal(body.code, 'forbidden-fields');
+});
