@@ -344,6 +344,7 @@ export function createScribeReceiptVerifier(scribeClient, { pollAttempts = 1, po
         tenantId: query.tenantId ?? null,
         agentName: query.seatId,
         seatId: query.seatId,
+        from: query.from ?? null,
         messageId: query.messageId,
         threadId: query.threadId ?? null,
         correlationId: query.correlationId ?? null,
@@ -426,6 +427,7 @@ export function createBrowserWakeAdapter({
       const expected = {
         tenantId: verifiedWake.tenantId || null,
         seatId: verifiedWake.seatId,
+        from: verifiedWake.from ?? null,
         messageId: verifiedWake.messageId,
         threadId: verifiedWake.threadId ?? null,
         correlationId: ctx?.correlationId || verifiedWake.correlationId || null,
@@ -555,6 +557,7 @@ export function createDesktopWakeAdapter({
       const expected = {
         tenantId: verifiedWake.tenantId || null,
         seatId: verifiedWake.seatId,
+        from: verifiedWake.from ?? null,
         messageId: verifiedWake.messageId,
         threadId: verifiedWake.threadId ?? null,
         correlationId: context?.correlationId || verifiedWake.correlationId || null,
