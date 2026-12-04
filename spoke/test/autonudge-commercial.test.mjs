@@ -1265,3 +1265,44 @@ test('REGRESSION (#2017): independent correlated read/reply verification across 
     await rm(tmpDir, { recursive: true, force: true });
   }
 });
+
+test('Troy ruling Dec 4: the knock may carry the letter subject (bounded plain string); everything else stays forbidden', async () => {
+  const relayKey = createRelaySigningKey();
+  const nowMs = Date.UTC(2026, 11, 4, 16, 0, 0);
+  const base = buildWakeClaims({
+    tenantId: 'troy', deviceId: 'pc-troy', seatId: 'chatgpt', provider: 'browser', messageId: 2430, iat: Math.floor(nowMs / 1000),
+  });
+  const opts = (envelope) => ({ publicKeyX: relayKey.publicKeyX, envelope, expectedTenantId: 'troy', expectedDeviceId: 'pc-troy', now: nowMs });
+  const { wakeActionHash } = await import('../hands-mcp/src/shared/wake-protocol.mjs');
+  const meta = { ...base, subject: 'AutoNudge knock test 2026-12-04', from: 'paul' };
+  meta.actionHash = wakeActionHash(meta);
+  const ok = verifyWakeEnvelope(opts(makeRawSignedEnvelope(relayKey, meta)));
+  assert.equal(ok.ok, true, ok.error);
+  assert.equal(ok.claims.subject, 'AutoNudge knock test 2026-12-04');
+  const long = verifyWakeEnvelope(opts(makeRawSignedEnvelope(relayKey, { ...base, subject: 'x'.repeat(201) })));
+  assert.equal(long.code, 'invalid-subject');
+  const ctl = verifyWakeEnvelope(opts(makeRawSignedEnvelope(relayKey, { ...base, subject: 'line1\nline2' })));
+  assert.equal(ctl.code, 'invalid-subject');
+  const body = verifyWakeEnvelope(opts(makeRawSignedEnvelope(relayKey, { ...base, subject: 's', body: 'letter text' })));
+  assert.equal(body.code, 'forbidden-fields');
+});
+
+test('Troy ruling Dec 4: relay binds from and subject into actionHash; spoke verifies it (live envelope 2429 shape)', async () => {
+  const { canonicalJson, sha256Hex } = await import('../hands-mcp/src/shared/protocol.mjs');
+  const relayKey = createRelaySigningKey();
+  const nowMs = Date.UTC(2026, 11, 4, 16, 0, 0);
+  const base = buildWakeClaims({ tenantId: 'troy', deviceId: 'pc-troy', seatId: 'chatgpt', provider: 'browser', messageId: 2429, threadId: 2429, iat: Math.floor(nowMs / 1000) });
+  const withMeta = { ...base, from: 'paul', subject: 'AutoNudge knock test 2026-12-04' };
+  // The live relay's hash: the original seven fields plus from and subject.
+  withMeta.actionHash = sha256Hex(canonicalJson({ capability: 'wake.read', deviceId: 'pc-troy', from: 'paul', messageId: 2429, provider: 'browser', seatId: 'chatgpt', subject: 'AutoNudge knock test 2026-12-04', tenantId: 'troy', threadId: 2429 }));
+  assert.equal(withMeta.actionHash.slice(0, 10), 'beba2c1dde', 'matches the hash the live relay sent for letter 2429');
+  const opts = (envelope) => ({ publicKeyX: relayKey.publicKeyX, envelope, expectedTenantId: 'troy', expectedDeviceId: 'pc-troy', now: nowMs });
+  const ok = verifyWakeEnvelope(opts(makeRawSignedEnvelope(relayKey, withMeta)));
+  assert.equal(ok.ok, true, ok.error);
+  const tampered = verifyWakeEnvelope(opts(makeRawSignedEnvelope(relayKey, { ...withMeta, subject: 'changed' })));
+  assert.equal(tampered.code, 'action-hash-mismatch');
+  const badFrom = verifyWakeEnvelope(opts(makeRawSignedEnvelope(relayKey, { ...withMeta, from: 'Paul <x>' })));
+  assert.equal(badFrom.code, 'invalid-from');
+  const plain = verifyWakeEnvelope(opts(makeRawSignedEnvelope(relayKey, base)));
+  assert.equal(plain.ok, true, 'a wake without from/subject still verifies');
+});

@@ -21,6 +21,9 @@ export const MAX_WAKE_TTL_SECONDS = 300;
 export const MAX_CLOCK_SKEW_SECONDS = 30;
 export const MAX_DEVICE_ASSERTION_TTL_SECONDS = 120;
 export const MAX_WAKE_ENVELOPE_BYTES = 2048;
+// Troy's ruling (Dec 4 2026): the knock carries the letter number, subject and sender.
+// The subject is allowed as a short plain string; it is never typed into a page or a command.
+export const MAX_WAKE_SUBJECT_CHARS = 200;
 
 export const ALLOWED_WAKE_PROVIDERS = Object.freeze([
   'browser',
@@ -49,7 +52,6 @@ export const FORBIDDEN_WAKE_FIELDS = Object.freeze([
   'systemPrompt',
   'system_prompt',
   'content',
-  'subject',
   'command',
   'cmd',
   'shell',
@@ -118,6 +120,9 @@ export function wakeActionHash(claims) {
     seatId: String(claims.seatId),
     tenantId: String(claims.tenantId),
     threadId: claims.threadId == null ? null : Number(claims.threadId),
+    // Troy ruling Dec 4: when the knock carries the sender and subject, the relay binds them into the hash too.
+    ...(claims.from != null ? { from: String(claims.from) } : {}),
+    ...(claims.subject != null ? { subject: String(claims.subject) } : {}),
   }));
 }
 
@@ -241,6 +246,12 @@ export function verifyWakeEnvelope({
     const forbidden = findForbiddenFields(claims);
     if (forbidden.length) {
       return { ok: false, code: 'forbidden-fields', error: `wake envelope carries forbidden fields: ${forbidden.join(', ')}` };
+    }
+    if (claims.subject != null && (typeof claims.subject !== 'string' || claims.subject.length > MAX_WAKE_SUBJECT_CHARS || /[\u0000-\u001f\u007f]/.test(claims.subject))) {
+      return { ok: false, code: 'invalid-subject', error: `subject must be a plain string of at most ${MAX_WAKE_SUBJECT_CHARS} characters` };
+    }
+    if (claims.from != null && !SEAT_RE.test(String(claims.from))) {
+      return { ok: false, code: 'invalid-from', error: 'from must be a Scribe agent name' };
     }
     if (claims.aud !== WAKE_ENVELOPE_AUDIENCE) {
       return { ok: false, code: 'wrong-audience', error: 'wrong wake envelope audience' };
