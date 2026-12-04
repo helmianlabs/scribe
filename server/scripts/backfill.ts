@@ -21,7 +21,7 @@ import { activeExtraRules, activeRulebook, recordFilingsBulk } from '../src/serv
 const args = process.argv.slice(2);
 const arg = (k: string) => { const i = args.indexOf(k); return i >= 0 ? args[i + 1] : undefined; };
 const url = process.env.DATABASE_WRITE_URL; if (!url) throw new Error('DATABASE_WRITE_URL not set');
-const db = new pg.Client({ connectionString: url, ssl: { rejectUnauthorized: false } });
+const db = new pg.Client({ connectionString: url, ssl: true });
 await db.connect();
 const presetArg = arg('--preset');
 const book = presetArg ? PRESETS[presetArg.toUpperCase() as keyof typeof PRESETS] : await activeRulebook(db);

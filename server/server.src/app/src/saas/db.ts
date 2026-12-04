@@ -22,7 +22,7 @@ export function pgDb(connectionString: string, ssl: boolean): Db {
   const pool = new pg.Pool({
     connectionString,
     max: Number(process.env.DATABASE_POOL_MAX || 10),
-    ssl: ssl ? { rejectUnauthorized: false } : undefined,
+    ssl: ssl ? true : undefined,
     application_name: "helmian-scribe",
   });
   return {
