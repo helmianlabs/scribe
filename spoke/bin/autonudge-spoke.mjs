@@ -34,6 +34,7 @@ import {
   createOpenWebUiLocalAdapter,
   createScribeReceiptVerifier,
 } from '../src/autonudge/wake-adapters.mjs';
+import { createOAuthTokenProvider, describeOAuthState, loadOAuthState, loginInteractive, oauthFilePath } from '../src/autonudge/scribe-oauth.mjs';
 
 function defaultStateDir() {
   const base = process.env.LOCALAPPDATA || join(homedir(), '.helmian');
@@ -111,15 +112,16 @@ export function createScribeMcpClient({
         ...(threadId != null ? { thread_id: Number(threadId) } : {}),
       });
     },
-    async getMessageReceipts({ tenantId = null, agentName, seatId, messageId, threadId = null, correlationId = null, envelopeId = null }) {
+    async getMessageReceipts({ tenantId = null, agentName, seatId, from = null, messageId, threadId = null, correlationId = null, envelopeId = null }) {
       const targetSeat = seatId || agentName;
+      // Scribe's message_receipts lists letters SENT BY agent_name, so ask as the
+      // letter's sender (the wake's `from`) and read sent[].receipts for this id.
       const data = await callTool('message_receipts', {
-        agent_name: targetSeat,
+        agent_name: from || targetSeat,
         message_ids: [Number(messageId)],
       });
-      const matchedMsg = Array.isArray(data?.messages)
-        ? data.messages.find((m) => Number(m?.id ?? m?.message_id) === Number(messageId)) || null
-        : null;
+      const sentList = Array.isArray(data?.sent) ? data.sent : (Array.isArray(data?.messages) ? data.messages : []);
+      const matchedMsg = sentList.find((m) => Number(m?.id ?? m?.message_id) === Number(messageId)) || null;
       const list = Array.isArray(data?.receipts)
         ? data.receipts
         : (Array.isArray(matchedMsg?.receipts) ? matchedMsg.receipts : []);
@@ -206,6 +208,20 @@ function resolveApiSeatModels(provider, pCfg) {
     || null;
   if (!seats.length || !defaultModel) return {};
   return Object.fromEntries(seats.map((s) => [s, defaultModel]));
+}
+
+/**
+ * Scribe credential for the receipt check: the env token named by
+ * cfg.scribe.tokenEnv when that variable is set, otherwise the runner's own
+ * self-renewing OAuth sign-in (`autonudge-spoke.mjs login`).
+ */
+export function createScribeTokenProvider(scribeCfg = {}, { env = process.env, stateDir = scribeCfg.stateDir || defaultStateDir(), fetchImpl = fetch } = {}) {
+  const oauth = createOAuthTokenProvider({ file: scribeCfg.oauthFile || oauthFilePath(stateDir), fetchImpl });
+  return async () => {
+    const fromEnv = scribeCfg.tokenEnv ? env[scribeCfg.tokenEnv] : null;
+    if (fromEnv) return fromEnv;
+    return oauth();
+  };
 }
 
 export function createDaemonAdapters({
@@ -301,7 +317,7 @@ export function createDaemonRuntime({
   const effectiveScribeClient = scribeClient || (cfg?.scribe?.url
     ? createScribeMcpClient({
       url: cfg.scribe.url,
-      tokenProvider: cfg.scribe.tokenProvider || (async () => (cfg.scribe.tokenEnv ? process.env[cfg.scribe.tokenEnv] : null)),
+      tokenProvider: cfg.scribe.tokenProvider || createScribeTokenProvider(cfg.scribe),
       fetchImpl,
       timeoutMs: cfg.scribe.timeoutMs || 10_000,
     })
@@ -416,6 +432,30 @@ if (isMain) {
     const pub = await enrollDeviceIdentity({ tenantId, deviceId, storePath: identityPath });
     console.log(JSON.stringify(pub, null, 2));
     process.exit(0);
+  }
+
+  if (cmd === 'login' || cmd === 'login-status') {
+    let cfg = {};
+    try { cfg = JSON.parse((await readFile(configPath, 'utf8')).replace(/^\uFEFF/, '')); } catch { /* use flags */ }
+    const file = cfg?.scribe?.oauthFile || oauthFilePath(stateDir);
+    if (cmd === 'login-status') {
+      console.log(JSON.stringify(describeOAuthState(await loadOAuthState(file))));
+      process.exit(0);
+    }
+    const baseUrl = flag('scribe-url') || cfg?.scribe?.url?.replace(/\/mcp\/?$/, '') || 'https://scribe.dairyforge.com';
+    try {
+      const status = await loginInteractive({
+        baseUrl,
+        file,
+        open: process.argv.includes('--no-open') ? null : undefined,
+        onAuthorizeUrl: () => console.log('Opened the Scribe sign-in page in your browser. Approve it there to finish.'),
+      });
+      console.log(JSON.stringify(status));
+      process.exit(0);
+    } catch (err) {
+      console.error(`Scribe sign-in failed: ${err.message}`);
+      process.exit(1);
+    }
   }
 
   if (cmd === 'rotate') {
