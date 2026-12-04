@@ -120,6 +120,9 @@ export function wakeActionHash(claims) {
     seatId: String(claims.seatId),
     tenantId: String(claims.tenantId),
     threadId: claims.threadId == null ? null : Number(claims.threadId),
+    // Troy ruling Dec 4: when the knock carries the sender and subject, the relay binds them into the hash too.
+    ...(claims.from != null ? { from: String(claims.from) } : {}),
+    ...(claims.subject != null ? { subject: String(claims.subject) } : {}),
   }));
 }
 
@@ -246,6 +249,9 @@ export function verifyWakeEnvelope({
     }
     if (claims.subject != null && (typeof claims.subject !== 'string' || claims.subject.length > MAX_WAKE_SUBJECT_CHARS || /[\u0000-\u001f\u007f]/.test(claims.subject))) {
       return { ok: false, code: 'invalid-subject', error: `subject must be a plain string of at most ${MAX_WAKE_SUBJECT_CHARS} characters` };
+    }
+    if (claims.from != null && !SEAT_RE.test(String(claims.from))) {
+      return { ok: false, code: 'invalid-from', error: 'from must be a Scribe agent name' };
     }
     if (claims.aud !== WAKE_ENVELOPE_AUDIENCE) {
       return { ok: false, code: 'wrong-audience', error: 'wrong wake envelope audience' };
