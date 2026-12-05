@@ -34,7 +34,7 @@ $ErrorActionPreference = 'Stop'
 $name = '${TASK_NAME}'
 $me = if ($env:USERDOMAIN) { "$env:USERDOMAIN\\$env:USERNAME" } else { $env:USERNAME }
 Stop-ScheduledTask -TaskName $name -ErrorAction SilentlyContinue
-Get-CimInstance Win32_Process -Filter "Name='node.exe'" -ErrorAction SilentlyContinue | Where-Object { $_.CommandLine -like '*hands-spoke.mjs*' -and $_.CommandLine -notlike '* pair*' } | ForEach-Object { Stop-Process -Id $_.ProcessId -Force -ErrorAction SilentlyContinue }
+Get-CimInstance Win32_Process -Filter "Name='node.exe'" -ErrorAction SilentlyContinue | Where-Object { $_.CommandLine -like ('*' + $Dir + '*') -and $_.CommandLine -like '*hands-spoke.mjs*' -and $_.CommandLine -notlike '* pair*' } | ForEach-Object { Stop-Process -Id $_.ProcessId -Force -ErrorAction SilentlyContinue }
 $conhost = Join-Path $env:SystemRoot 'System32\\conhost.exe'
 $arg = '--headless "' + (Join-Path $Dir 'node.exe') + '" "' + (Join-Path $Dir 'bin\\hands-spoke.mjs') + '"'
 $action = New-ScheduledTaskAction -Execute $conhost -Argument $arg -WorkingDirectory $Dir

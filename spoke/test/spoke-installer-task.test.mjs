@@ -19,6 +19,28 @@ test('task script runs the spoke hidden, restarts on failure, no time limit, sta
   assert.doesNotMatch(s, /RunLevel Highest/);
 });
 
+test('task script stops only a hands-spoke.mjs whose command line contains the Scribe install dir', () => {
+  const s = taskScript();
+  assert.match(s, /CommandLine -like \('\*' \+ \$Dir \+ '\*'\)/);
+  assert.match(s, /CommandLine -like '\*hands-spoke\.mjs\*'/);
+  assert.doesNotMatch(s, /Where-Object \{ \$_\.CommandLine -like '\*hands-spoke\.mjs\*' -and \$_\.CommandLine -notlike '\* pair\*'/);
+});
+
+test('Scribe installer never ends, deletes, or matches the HelmianSpoke task', async () => {
+  const { readFile } = await import('node:fs/promises');
+  const iss = await readFile(new URL('../spoke-installer/Scribe.iss', import.meta.url), 'utf8');
+  assert.doesNotMatch(iss, /\/End \/TN HelmianSpoke/);
+  assert.doesNotMatch(iss, /\/Delete \/TN HelmianSpoke/);
+  assert.doesNotMatch(iss, /EndOldTask/);
+  assert.doesNotMatch(iss, /DelOldTask/);
+  assert.doesNotMatch(iss, /\^Helmian\[ _-\]\?\(Spoke\|Bridge\)/);
+  assert.match(iss, /\^Helmian\[ _-\]\+\(Spoke\|Bridge\)/);
+  assert.match(iss, /TaskName -ne ''HelmianSpoke''/);
+  assert.match(iss, /CommandLine -like ''\*' \+ ExpandConstant\('\{app\}'\) \+ '\*'' -and \$_\.CommandLine -like ''\*hands-spoke\.mjs\*''/);
+  assert.match(iss, /\/End \/TN Scribe/);
+  assert.match(iss, /\/Delete \/TN Scribe \/F/);
+});
+
 test('schtasks fallback keeps the quotes and runs as the signed-in user, hidden', () => {
   const a = schtasksCreateArgs('C:\\Users\\t\\AppData\\Local\\Programs\\Scribe', env);
   assert.match(a, /\/RU "PC\\sam" \/IT/);

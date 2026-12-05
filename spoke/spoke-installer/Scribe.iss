@@ -41,8 +41,6 @@ Name: "{group}\Sign in to SuperGrok (your plan)"; Filename: "{app}\node.exe"; Pa
 [UninstallRun]
 Filename: "schtasks.exe"; Parameters: "/End /TN Scribe"; Flags: runhidden; RunOnceId: "EndSpokeTask"
 Filename: "schtasks.exe"; Parameters: "/Delete /TN Scribe /F"; Flags: runhidden; RunOnceId: "DelSpokeTask"
-Filename: "schtasks.exe"; Parameters: "/End /TN HelmianSpoke"; Flags: runhidden; RunOnceId: "EndOldTask"
-Filename: "schtasks.exe"; Parameters: "/Delete /TN HelmianSpoke /F"; Flags: runhidden; RunOnceId: "DelOldTask"
 
 [UninstallDelete]
 Type: files; Name: "{userappdata}\Scribe\hands-spoke.json"
@@ -66,24 +64,24 @@ begin
   Result := FileExists(ExpandConstant('{userappdata}\Scribe\hands-spoke.json')) or FileExists(ExpandConstant('{userappdata}\Helmian\hands-spoke.json'));
 end;
 
-{ Stop the running spoke (scheduled task and any node process running
-  hands-spoke.mjs, wherever it was started from) so the new files are the
-  ones that run. Only the spoke is stopped; other node processes are left alone. }
+{ Stop the running Scribe spoke (the Scribe scheduled task and any node
+  process running hands-spoke.mjs from the Scribe install folder) so the new
+  files are the ones that run. The Helmian spoke is left running. Other node
+  processes are left alone. }
 function PrepareToInstall(var NeedsRestart: Boolean): String;
 var
   ResultCode: Integer;
 begin
   Exec(ExpandConstant('{sys}\schtasks.exe'), '/End /TN Scribe', '', SW_HIDE, ewWaitUntilTerminated, ResultCode);
-  Exec(ExpandConstant('{sys}\schtasks.exe'), '/End /TN HelmianSpoke', '', SW_HIDE, ewWaitUntilTerminated, ResultCode);
   Exec(ExpandConstant('{sys}\WindowsPowerShell\v1.0\powershell.exe'),
-    '-NoProfile -ExecutionPolicy Bypass -Command "Get-CimInstance Win32_Process -Filter \"Name=''node.exe''\" | Where-Object { $_.CommandLine -like ''*hands-spoke.mjs*'' } | ForEach-Object { Stop-Process -Id $_.ProcessId -Force -ErrorAction SilentlyContinue }"',
+    '-NoProfile -ExecutionPolicy Bypass -Command "Get-CimInstance Win32_Process -Filter \"Name=''node.exe''\" | Where-Object { $_.CommandLine -like ''*' + ExpandConstant('{app}') + '*'' -and $_.CommandLine -like ''*hands-spoke.mjs*'' } | ForEach-Object { Stop-Process -Id $_.ProcessId -Force -ErrorAction SilentlyContinue }"',
     '', SW_HIDE, ewWaitUntilTerminated, ResultCode);
   { Legacy spokes: older builds registered tasks under other names (e.g.
     "Helmian Spoke" running helmian-spoke.exe from Downloads). Stop and
     unregister those tasks and kill helmian-spoke.exe from any path so only the
     new spoke answers for this PC. The old exe file itself is left in place. }
   Exec(ExpandConstant('{sys}\WindowsPowerShell\v1.0\powershell.exe'),
-    '-NoProfile -ExecutionPolicy Bypass -Command "Get-ScheduledTask -ErrorAction SilentlyContinue | Where-Object { ($_.TaskName -ne ''HelmianSpoke'' -and $_.TaskName -ne ''Scribe'') -and ($_.TaskName -match ''^Helmian[ _-]?(Spoke|Bridge)'' -or ($_.Actions | Where-Object { $_.Execute -like ''*helmian-spoke.exe*'' })) } | ForEach-Object { Stop-ScheduledTask -InputObject $_ -ErrorAction SilentlyContinue; Unregister-ScheduledTask -TaskName $_.TaskName -TaskPath $_.TaskPath -Confirm:$false -ErrorAction SilentlyContinue }; Get-Process -Name helmian-spoke -ErrorAction SilentlyContinue | Stop-Process -Force -ErrorAction SilentlyContinue"',
+    '-NoProfile -ExecutionPolicy Bypass -Command "Get-ScheduledTask -ErrorAction SilentlyContinue | Where-Object { ($_.TaskName -ne ''HelmianSpoke'' -and $_.TaskName -ne ''Scribe'') -and ($_.TaskName -match ''^Helmian[ _-]+(Spoke|Bridge)'' -or ($_.Actions | Where-Object { $_.Execute -like ''*helmian-spoke.exe*'' })) } | ForEach-Object { Stop-ScheduledTask -InputObject $_ -ErrorAction SilentlyContinue; Unregister-ScheduledTask -TaskName $_.TaskName -TaskPath $_.TaskPath -Confirm:$false -ErrorAction SilentlyContinue }; Get-Process -Name helmian-spoke -ErrorAction SilentlyContinue | Stop-Process -Force -ErrorAction SilentlyContinue"',
     '', SW_HIDE, ewWaitUntilTerminated, ResultCode);
   Sleep(1500);
   Result := '';
@@ -128,7 +126,7 @@ begin
   end;
 end;
 
-{ Uninstall: stop any running spoke so its files can be removed. }
+{ Uninstall: stop the running Scribe spoke so its files can be removed. The Helmian spoke is left running. }
 procedure CurUninstallStepChanged(CurUninstallStep: TUninstallStep);
 var
   ResultCode: Integer;
@@ -136,7 +134,7 @@ begin
   if CurUninstallStep = usUninstall then
   begin
     Exec(ExpandConstant('{sys}\WindowsPowerShell\v1.0\powershell.exe'),
-      '-NoProfile -ExecutionPolicy Bypass -Command "Get-CimInstance Win32_Process -Filter \"Name=''node.exe''\" | Where-Object { $_.CommandLine -like ''*hands-spoke.mjs*'' } | ForEach-Object { Stop-Process -Id $_.ProcessId -Force -ErrorAction SilentlyContinue }"',
+      '-NoProfile -ExecutionPolicy Bypass -Command "Get-CimInstance Win32_Process -Filter \"Name=''node.exe''\" | Where-Object { $_.CommandLine -like ''*' + ExpandConstant('{app}') + '*'' -and $_.CommandLine -like ''*hands-spoke.mjs*'' } | ForEach-Object { Stop-Process -Id $_.ProcessId -Force -ErrorAction SilentlyContinue }"',
       '', SW_HIDE, ewWaitUntilTerminated, ResultCode);
   end;
 end;
