@@ -381,6 +381,9 @@ export function createBrowserWakeAdapter({
   if (typeof sendWakeToExtension !== 'function') {
     throw new TypeError('BrowserWakeAdapter requires sendWakeToExtension function');
   }
+  // Envelopes Guard already knocked with. A retry after a knock only waits for
+  // the Scribe read receipt; it never sends the same envelope to Guard again.
+  const knocked = new Map();
   return {
     id,
     provider: 'browser',
@@ -408,8 +411,11 @@ export function createBrowserWakeAdapter({
           detail: 'browser seat requires a correlated Scribe receipt verifier',
         };
       }
+      const nowMs = Date.now();
+      for (const [k, at] of knocked) if (nowMs - at > 60 * 60 * 1000) knocked.delete(k);
+      const alreadyKnocked = Boolean(verifiedWake.envelopeId && knocked.has(verifiedWake.envelopeId));
       // Pass ONLY the signed wake envelope + site/correlation metadata (no body/prompt/secrets).
-      const res = await sendWakeToExtension({
+      const res = alreadyKnocked ? { ok: true, alreadyKnocked: true } : await sendWakeToExtension({
         type: 'helmian:spoke-wake',
         correlationId: verifiedWake.correlationId,
         envelopeId: verifiedWake.envelopeId,
@@ -419,7 +425,11 @@ export function createBrowserWakeAdapter({
         threadId: verifiedWake.threadId,
         envelope: ctx.rawEnvelope || null,
       });
-      if (!res || !res.ok) {
+      // Guard answers replay-rejected only for an envelope it already took; the
+      // knock went out (or was refused) once, so just check for the read.
+      const replayed = res && !res.ok && res.reason === 'replay-rejected';
+      if (res && res.ok && !alreadyKnocked && verifiedWake.envelopeId) knocked.set(verifiedWake.envelopeId, nowMs);
+      if ((!res || !res.ok) && !replayed) {
         const reason = res?.reason || 'extension-unavailable';
         const retryable = ['busy', 'browser-logged-out', 'tab-unavailable', 'extension-unavailable', 'browser-ipc-not-connected'].includes(reason);
         return { ok: false, retryable, reason, detail: res?.detail || reason };

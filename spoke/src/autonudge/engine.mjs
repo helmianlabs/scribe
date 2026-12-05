@@ -426,12 +426,18 @@ export function createAutoNudgeEngine({
   async function replayPending() {
     const due = await store.listDuePending();
     const results = [];
+    // One dispatch per seat per pass: a backlog for one AI goes out one at a
+    // time on later passes instead of a burst of tries in the same second.
+    const seatsThisPass = new Set();
     for (const item of due) {
       const prior = await store.getIdempotency(item.idempotencyKey);
       if (prior && prior.state === 'acked') {
         await store.removePending(item.envelopeId);
         continue;
       }
+      const seatKey = item.claims?.seatId ?? '';
+      if (seatsThisPass.has(seatKey)) continue;
+      seatsThisPass.add(seatKey);
       const r = await dispatchVerified({
         envelope: item.envelope,
         claims: item.claims,
