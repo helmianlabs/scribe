@@ -7,8 +7,8 @@ import pg from "pg";
 import { localEmbedder, backfillEmbeddings } from "../src/embeddings.js";
 
 const arg = (k: string, d: number) => { const i = process.argv.indexOf(k); return i > 0 ? Number(process.argv[i + 1]) : d; };
-const read = new pg.Pool({ connectionString: process.env.DATABASE_URL, max: 1, ssl: { rejectUnauthorized: false } });
-const write = new pg.Pool({ connectionString: process.env.DATABASE_WRITE_URL, max: 1, ssl: { rejectUnauthorized: false } });
+const read = new pg.Pool({ connectionString: process.env.DATABASE_URL, max: 1, ssl: true });
+const write = new pg.Pool({ connectionString: process.env.DATABASE_WRITE_URL, max: 1, ssl: true });
 const embedder = localEmbedder();
 let after = 0, total = 0;
 const batch = arg("--batch", 200), max = arg("--max", Infinity);

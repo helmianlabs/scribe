@@ -27,7 +27,7 @@ async function load(): Promise<{ items: MemoryItem[]; origin: string }> {
   const url = process.env.DATABASE_URL;
   if (!url) throw new Error('Set DATABASE_URL (read-only) or pass --fixture');
   const n = Number(arg('--sample') ?? 2000);
-  const client = new pg.Client({ connectionString: url, ssl: { rejectUnauthorized: false } });
+  const client = new pg.Client({ connectionString: url, ssl: true });
   await client.connect();
   try {
     await client.query('BEGIN TRANSACTION READ ONLY');

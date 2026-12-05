@@ -22,7 +22,7 @@ const { Pool } = pg;
 const pool = new Pool({
   connectionString: DATABASE_URL,
   max: 3,
-  ssl: { rejectUnauthorized: false },
+  ssl: true,
   application_name: "claude-memory-mcp",
 });
 
@@ -308,7 +308,7 @@ export async function closePool(): Promise<void> {
 const writePool = new Pool({
   connectionString: DATABASE_WRITE_URL,
   max: 2,
-  ssl: { rejectUnauthorized: false },
+  ssl: true,
   application_name: "claude-memory-mcp-write",
 });
 

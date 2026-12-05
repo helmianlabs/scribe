@@ -287,7 +287,13 @@ export async function importHistory(
         let redactions = 0;
         for (let i = 0; i < parts.length; i++) {
           const marker = `[scribe-import ${key}#${i + 1}of${parts.length}]`;
-          const found = await q.query("SELECT 1 AS x FROM messages WHERE tenant_id = $1 AND position($2 IN text) > 0 LIMIT 1", [tenant.id, marker]);
+          // Index-served duplicate check: a LIKE on the exact marker, with the
+          // marker wildcards escaped, is the same substring match position()
+          // made, and pg_trgm serves LIKE through messages_text_trgm
+          // (003_search_index.sql). position() cannot use that index, so an
+          // unsaved part scanned the text of every message the tenant holds.
+          const markerPattern = `%${marker.replace(/[\\%_]/g, (ch) => `\\${ch}`)}%`;
+          const found = await q.query("SELECT 1 AS x FROM messages WHERE tenant_id = $1 AND text LIKE $2 ESCAPE '\\' LIMIT 1", [tenant.id, markerPattern]);
           if (found.rows.length) continue; // this part is already in the vault
           const prep = prepared[i];
           const saved = await saveMemory(q, tenant.id, plan, { content: prep.text, source: parsed.sourceTag, category, tags: ["import", parsed.format] });

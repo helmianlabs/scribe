@@ -7,7 +7,7 @@ import pg from 'pg';
 import { classify, classifyBatch, distribution, presetsFor, type MemoryItem } from '../src/librarian/index.ts';
 const PRESETS = presetsFor(process.env.LIBRARIAN_VOCAB, 'owner'); // owner's ops script: owner pack unless LIBRARIAN_VOCAB=generic
 const book = PRESETS[(process.env.PRESET ?? 'D') as 'A' | 'B' | 'C' | 'D'];
-const c = new pg.Client({ connectionString: process.env.DATABASE_URL, ssl: { rejectUnauthorized: false } });
+const c = new pg.Client({ connectionString: process.env.DATABASE_URL, ssl: true });
 await c.connect();
 await c.query('BEGIN TRANSACTION READ ONLY');
 const r = await c.query(`SELECT m.id, m.text, m.sender, c.name AS conv FROM messages m LEFT JOIN conversations c ON c.uuid = m.conversation_uuid ORDER BY m.id`);
